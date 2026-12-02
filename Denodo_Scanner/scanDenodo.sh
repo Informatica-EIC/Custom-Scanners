@@ -18,6 +18,9 @@ export SCANNER_TRUSTSTORE_PWD=
 export JAVA_OPTS="-Djavax.net.ssl.trustStore=$SCANNER_TRUSTSTORE -Djavax.net.ssl.trustStorePassword=$SCANNER_TRUSTSTORE_PWD -Djavax.net.ssl.trustStoreType=JKS"
 
 java ${JAVA_OPTS} -cp "denodoCustomScanner.jar:lib/*" com.infa.edc.scanner.denodo.DenodoScanner ${propfile} $2
+# keep the exit code of java, so a scheduler (cron etc.) can see a failure
+rc=$?
 
 #complete
 echo Finished
+exit $rc
