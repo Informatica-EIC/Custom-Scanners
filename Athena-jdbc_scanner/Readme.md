@@ -43,12 +43,47 @@ Create a custom resource type
 Install and Run the Athena Scanner
 ----------------------------------
 
-* download `edcAthena_Scanner_v<n_n>.zip` and unzip contents
+* download `edcAthena_Scanner_v<n_n>.zip` from the TSFTP folder `/updates/Catalog_Solutions/Custom_Scanner` (the zip is not stored on GitHub) and unzip contents
+* download the Amazon Athena JDBC driver and copy it to the `lib` folder - the driver is not part of the scanner zip, so you can update it at any time
+  * use the single jar that includes its dependencies: `athena-jdbc-<version>-with-dependencies.jar` (tested with 4.0.0), from the Athena JDBC driver download in the AWS documentation (the `-with-dependencies` jar is not on Maven Central)
+  * keep only one Athena driver jar in `lib` - when updating, remove the old one first
+  * the "lean jar and separate dependencies" download works too, but means copying about 110 jars to `lib` (and their file names do not show the versions) - the single jar is easier to update
+  * older drivers bundle outdated libraries (e.g. AthenaJDBC42_2.0.6.jar contains log4j 1.2.17 and jackson 2.9.5) - not recommended
 * edit athena.properties - configuring 
-    * jdbc.class
+    * jdbc.driver.class
     * jdbc.url
-    * user (aws access key)
-    * pwd (aws secret_key) - leave empty to be prompted
+    * the AWS credentials - by default the standard AWS environment variables or credentials file are used, see "AWS credentials" below
+    * (optional) user (aws access key) and pwd (aws secret key) instead - leave pwd empty to be prompted
+
+### AWS credentials
+
+the sample `athena.properties` uses `CredentialsProvider=DefaultChain` in `jdbc.url`: the scanner (via the driver) then looks for the credentials in the standard AWS places, the same as the AWS CLI and SDKs - nothing is typed or stored in the properties file:
+
+* environment variables: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for temporary credentials, `AWS_SESSION_TOKEN`
+* or the shared credentials file `%USERPROFILE%\.aws\credentials` (windows) / `~/.aws/credentials` - the `[default]` profile, or the profile named in `AWS_PROFILE` (`AWS_SHARED_CREDENTIALS_FILE` points to a file in another location)
+* or an IAM role, when the scanner runs in AWS
+
+to use one named profile of the credentials file instead: `CredentialsProvider=ProfileCredentials;ProfileName=<profile>`
+
+to use an access key directly: remove `CredentialsProvider` from `jdbc.url` and set `user` (access key id) and `pwd` (secret access key, empty = prompt). for temporary credentials add `;SessionToken=<token>` to the url (masked in the output)
+
+example (windows):
+
+```
+set AWS_ACCESS_KEY_ID=AKIA...
+set AWS_SECRET_ACCESS_KEY=...
+set AWS_SESSION_TOKEN=...
+athena.cmd
+```
+
+example (linux):
+
+```
+export AWS_ACCESS_KEY_ID=AKIA...
+export AWS_SECRET_ACCESS_KEY=...
+export AWS_SESSION_TOKEN=...
+./athena.sh
+```
 
 To run the scanner
 
@@ -57,7 +92,9 @@ on linux
   - athena.sh will zip the 4 csv files into `athena_edc_custom.zip`
 
 on windows
-* `java -cp "athenaScan.jar:lib/*" com.informatica.edc.custom.AthenaScanner <athena.properties>`
+* `athena.cmd`  optionally pass the name of the .properties file (default athena.properties)
+  - athena.cmd will zip the 4 csv files into `athena_edc_custom.zip`
+* or directly: `java -cp "athenaScan.jar;lib/*" com.informatica.edc.custom.AthenaScanner <athena.properties>`
 
 CSV output files, for import into EDC:
 * athenaTablesViews.csv - table & view metadata - including view sql for both (for tables it will show the s3 "location"
@@ -76,6 +113,9 @@ Create a resource to load the metadata
 
 ### Sample output
 -----------------
+
+note: the sample below is from an earlier version (with the v2 driver and log4j) - the driver and url lines differ with driver 4.x.
+the 4.x driver prints a few `SLF4J(W): No SLF4J providers were found` lines when it starts - they can be ignored
 
 ```
 AthenaScanner: athena.properties currentTimeMillis=1544461478757
@@ -142,3 +182,27 @@ Finished
 ```
 
 
+## Version history
+
+- v0_4 (2026-12)
+  - supports the Amazon Athena JDBC driver 4.0.0 (`com.amazon.athena.jdbc.AthenaDriver`, tested with `athena-jdbc-4.0.0-with-dependencies.jar`). It accepts the new `jdbc:athena://Region=..;OutputLocation=..` url and the v2 `jdbc:awsathena://AwsRegion=..;S3OutputLocation=..` url
+  - the zip no longer contains a jdbc driver or `log4j.jar` 1.2.17 (the old AthenaJDBC42 2.0.6 driver and log4j contained outdated libraries with known vulnerabilities; the scanner itself does not use log4j) - copy a current Athena JDBC driver to the `lib` folder, so it can be updated at any time without a new scanner zip
+  - opencsv 3.10 to 5.12.0
+  - the standard AWS credentials can be used: `CredentialsProvider=DefaultChain` in `jdbc.url` (environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, or the credentials file) - no prompt, user / pwd not used
+  - `athena.cmd` to start the scanner on windows
+  - tables where `SHOW CREATE TABLE` fails (for example tables created by a Glue crawler for XML files: they have no serde / input format, `SerDe Library: null`, and Athena fails with a NullPointerException): one `WARNING` line instead of a stack trace, and the S3 location and the table details (table type, table parameters such as `classification` and `recordCount`, storage info) are taken from `DESCRIBE FORMATTED`. the columns are extracted as before. the end of the scan reports how many tables this applied to
+  - a fatal error (for example the connection fails) ends the scanner with exit code 1, so `athena.sh` / `athena.cmd` (and schedulers) see the failure and do not create the zip
+  - the results of the `show databases / tables / views / create table / create view` commands are read by column position - with driver 4.x their one column is labelled `_col0` (the old driver used `database_name`, `tab_name` ..), so the scan found no databases
+  - secret values in the jdbc url (e.g. `SessionToken=..`, `SecretAccessKey=..`, `Password=..`) are masked in the console output
+  - if the jdbc driver is missing, a message explains where to copy it and the scanner stops with exit code 1
+  - the zip is published in the TSFTP folder, not stored on GitHub
+
+## Build the zip from source
+
+```
+javac --release 8 -cp "lib/*" -d bin src/com/informatica/edc/custom/AthenaScanner.java
+jar cf athenaScan.jar -C bin .
+zip -r edcAthena_Scanner_v0_4.zip athenaScan.jar athena.sh athena.cmd athena.properties Readme.md lib
+```
+
+the `lib` folder in the zip contains opencsv 5.12.0 with its dependencies (commons-lang3, commons-text, commons-beanutils, commons-collections, commons-collections4, commons-logging) and no jdbc driver - the scanner loads the driver by its class name, so it is not needed to compile. users add the driver (see above)

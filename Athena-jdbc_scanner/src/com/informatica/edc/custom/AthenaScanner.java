@@ -30,10 +30,16 @@ import com.opencsv.CSVWriter;
  */
 public class AthenaScanner {
 
-    public static final String version="0.3";
+    public static final String version="0.4";
     
     private String jdbcDriver="";
     private String jdbcUrl="";
+    // true when the jdbc url names an AWS CredentialsProvider (e.g. CredentialsProvider=DefaultChain): the keys then come from
+    // the standard aws places (environment variables / credentials file) - user / pwd are not used and there is no prompt
+    private boolean useCredentialsProvider = false;
+    // tables where SHOW CREATE TABLE failed, and how many of those could use DESCRIBE FORMATTED instead
+    private int createTableFailed = 0;
+    private int createTableFromDescribe = 0;
     private String userId="";
     private String passwd="";
     private ArrayList<String> schemaIncludeFilters = new ArrayList<String>();
@@ -77,16 +83,27 @@ public class AthenaScanner {
 			jdbcUrl =  prop.getProperty("jdbc.url");
 			userId =  prop.getProperty("user");
 			passwd = prop.getProperty("pwd");			
-			if (passwd==null || passwd.equals("<prompt>") || passwd.equals("")) {
+			useCredentialsProvider = usesCredentialsProvider(jdbcUrl);
+			if (useCredentialsProvider) {
+				if ((userId != null && userId.length() > 0) || (passwd != null && passwd.length() > 0)) {
+					System.out.println("note: jdbc.url has a CredentialsProvider - user and pwd in the properties file are not used");
+				}
+				userId = "";
+				passwd = "";
+			} else if (passwd==null || passwd.equals("<prompt>") || passwd.equals("")) {
 				System.out.println("password set to <prompt> for user " + userId  + " - waiting for user input...");
 				passwd = getPassword();
 //				System.out.println("pwd chars entered (debug):  " + passwd.length());
 			}
 			
 			System.out.println("   jdbc driver=" + jdbcDriver);
-			System.out.println("      jdbc url=" + jdbcUrl);
-			System.out.println("          user=" + userId);
-			System.out.println("           pwd=" + passwd.replaceAll(".", "*"));
+			System.out.println("      jdbc url=" + maskUrl(jdbcUrl));
+			if (useCredentialsProvider) {
+				System.out.println("   credentials=from the CredentialsProvider in jdbc.url (standard aws environment variables / credentials file)");
+			} else {
+				System.out.println("          user=" + userId);
+				System.out.println("           pwd=" + (passwd.isEmpty() ? "(empty)" : "********"));
+			}
 			
 			
 			System.out.println("Include/Exclude settings");
@@ -154,8 +171,8 @@ public class AthenaScanner {
 			System.out.println("Initializing jdbc driver class: " + jdbcDriver);
 			Class.forName(jdbcDriver);  
 			
-			System.out.println("establishing connection to: " + jdbcUrl);
-			Connection con=DriverManager.getConnection(jdbcUrl, userId, passwd);  
+			System.out.println("establishing connection to: " + maskUrl(jdbcUrl));
+			Connection con = useCredentialsProvider ? DriverManager.getConnection(jdbcUrl) : DriverManager.getConnection(jdbcUrl, userId, passwd);  
 			System.out.println("Connected!");
 
 			System.out.println("getting database metadata object (con.getMetaData())");
@@ -204,7 +221,7 @@ public class AthenaScanner {
 		        // schemas will have 0 or more records - but not be null
 			    while(schemas.next()) {
 			    	if (option1) {
-			    		schemaName = schemas.getString("database_name");
+			    		schemaName = schemas.getString(1); // show databases: 1 column (label depends on the driver)
 			    	} else {
 			    		schemaName = schemas.getString("TABLE_SCHEM");			    		
 			    	}
@@ -222,7 +239,7 @@ public class AthenaScanner {
 					    ResultSet viewRs = con.createStatement().executeQuery("show views in " + schemaName);
 					    List<String> views = new ArrayList<String>();
 					    while (viewRs.next()) {
-					    	views.add(viewRs.getString("views"));
+					    	views.add(viewRs.getString(1)); // show views: 1 column
 					    }
 					    System.out.println("\t\tviews found: " + views.toString());
 				    	
@@ -230,7 +247,7 @@ public class AthenaScanner {
 					    ResultSet tables = con.createStatement().executeQuery("show tables in " + schemaName);
 					    while(tables.next()) {
 					        //Print
-					    	tableName = tables.getString("tab_name");
+					    	tableName = tables.getString(1); // show tables: 1 column
 					        System.out.println("\t\t" + tableName);
 					        
 					        if (! isObjectIncluded(tableName, tableIncludeFilters, tableExcludeFilters)) {
@@ -248,22 +265,39 @@ public class AthenaScanner {
 					        		try {
 						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE VIEW " + schemaName + "." + tableName);
 							        	while (tabSQL.next()) {
-							        		viewBuf.append(tabSQL.getString("create view") + "\n");
+							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create view: 1 column
 							        	}
 					        		} catch (Exception ex) {
-					        			ex.printStackTrace();
+					        			System.out.println("\t\t\tWARNING: SHOW CREATE VIEW failed: " + shortMessage(ex));
 					        		}
 					        	} else {
 					        		System.out.println("\t\t\textracting create table statement:  "  + "SHOW CREATE TABLE " + schemaName + "." + tableName);
 					        		try {
 						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE TABLE " + schemaName + "." + tableName);
 							        	while (tabSQL.next()) {
-							        		viewBuf.append(tabSQL.getString("createtab_stmt") + "\n");
+							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create table: 1 column
 							        	}
 							        	s3Location = extractLocation(viewBuf.toString());
 							        	System.out.println("\t\t\tLocation=" + s3Location);
 					        		} catch (Exception ex) {
-					        			ex.printStackTrace();
+					        			// SHOW CREATE TABLE is not available for every table: a table created by a glue crawler for an xml file has no serde / input format
+					        			// ("SerDe Library: null") and athena fails with a NullPointerException. DESCRIBE FORMATTED works for those tables
+					        			String reason = shortMessage(ex);
+					        			System.out.println("\t\t\tWARNING: SHOW CREATE TABLE failed: " + reason);
+					        			createTableFailed++;
+					        			List<String> describe = describeFormatted(con, schemaName, tableName);
+					        			if (describe != null) {
+					        				s3Location = locationFromDescribe(describe);
+					        				viewBuf.setLength(0);
+					        				viewBuf.append("-- SHOW CREATE TABLE is not available for this table\n");
+					        				viewBuf.append("-- details from DESCRIBE FORMATTED:\n");
+					        				viewBuf.append(describeDetails(describe));
+					        				createTableFromDescribe++;
+					        				System.out.println("\t\t\tusing DESCRIBE FORMATTED instead, Location=" + s3Location);
+					        			} else {
+					        				viewBuf.setLength(0);
+					        				System.out.println("\t\t\tno DDL / location for this table - its columns are still extracted");
+					        			}
 					        		}
 					        	}
 					   
@@ -327,16 +361,24 @@ public class AthenaScanner {
 	
 			    }  // end loop for each schema
 			    System.out.println("finished schemas");
+		    if (createTableFailed > 0) {
+		    	System.out.println("tables where SHOW CREATE TABLE failed: " + createTableFailed + " (location and details taken from DESCRIBE FORMATTED for " + createTableFromDescribe + ") - their columns are extracted as usual");
+		    }
 
 		    }  // end loop for each catalog (usually only 1)		    
 
 		    System.out.println("closing athena jdbc connection...");
 		    con.close();  
 		} catch(ClassNotFoundException cne) {
-				System.out.println("\tcannot initialize class=" + jdbcDriver + " " + cne.getClass().getName() + " jdbc driver needs to be in current folder or CLASSPATH");
+				System.out.println("ERROR: the jdbc driver class " + jdbcDriver + " was not found (" + cne.getClass().getName() + ")");
+				System.out.println("\tcopy the Amazon Athena JDBC driver (athena-jdbc-<version>-with-dependencies.jar) to the lib folder - see Readme.md");
+				System.out.println("\tand check jdbc.driver.class in the properties file (for driver 4.x: com.amazon.athena.jdbc.AthenaDriver)");
+				System.exit(1);
 		} catch(Exception e) { 
 			 	System.out.println(e);
 				e.printStackTrace();
+				System.out.println("the scan failed - exiting with exit code 1");
+				System.exit(1);
 		}  
     	
     }
@@ -510,6 +552,108 @@ public class AthenaScanner {
 	/**
 	 * @param args
 	 */
+	/**
+	 * the message of an exception as one short line (for the console, instead of a stack trace)
+	 */
+	static String shortMessage(Throwable ex) {
+		String m = ex.getMessage();
+		if (m == null) {
+			return ex.getClass().getSimpleName();
+		}
+		m = m.replaceAll("\\s+", " ").trim();
+		return m.length() > 220 ? m.substring(0, 220) + "..." : m;
+	}
+
+	/**
+	 * DESCRIBE FORMATTED <schema>.<table>: one text line per row (null if the command fails)
+	 */
+	private List<String> describeFormatted(Connection con, String schemaName, String tableName) {
+		try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("DESCRIBE FORMATTED " + schemaName + "." + tableName)) {
+			List<String> rows = new ArrayList<String>();
+			while (rs.next()) {
+				rows.add(rs.getString(1));
+			}
+			return rows;
+		} catch (Exception ex) {
+			System.out.println("\t\t\tWARNING: DESCRIBE FORMATTED failed: " + shortMessage(ex));
+			return null;
+		}
+	}
+
+	/** the non-empty, trimmed, tab separated parts of one DESCRIBE FORMATTED row */
+	private static List<String> describeFields(String row) {
+		List<String> parts = new ArrayList<String>();
+		if (row != null) {
+			for (String p : row.split("\t")) {
+				if (p.trim().length() > 0) {
+					parts.add(p.trim());
+				}
+			}
+		}
+		return parts;
+	}
+
+	/**
+	 * the s3 location from the "Location:" row of DESCRIBE FORMATTED ("" if there is none)
+	 */
+	static String locationFromDescribe(List<String> rows) {
+		for (String row : rows) {
+			List<String> f = describeFields(row);
+			if (f.size() >= 2 && f.get(0).equals("Location:")) {
+				return f.get(1).equals("null") ? "" : f.get(1);
+			}
+		}
+		return "";
+	}
+
+	/**
+	 * the detail part of DESCRIBE FORMATTED (from "# Detailed Table Information" on: location, table type, table parameters,
+	 * serde / formats) as readable text - used when SHOW CREATE TABLE is not available
+	 */
+	static String describeDetails(List<String> rows) {
+		StringBuilder sb = new StringBuilder();
+		boolean details = false;
+		for (String row : rows) {
+			if (row != null && row.trim().startsWith("# Detailed Table Information")) {
+				details = true;
+			}
+			if (!details) {
+				continue;
+			}
+			List<String> f = describeFields(row);
+			if (f.isEmpty()) {
+				continue;
+			}
+			if (f.size() == 1) {
+				sb.append(f.get(0));
+			} else if (f.get(0).endsWith(":")) {
+				sb.append(f.get(0)).append(" ").append(String.join(" ", f.subList(1, f.size())));
+			} else {
+				sb.append("  ").append(f.get(0)).append(" = ").append(String.join(" ", f.subList(1, f.size())));
+			}
+			sb.append("\n");
+		}
+		return sb.toString();
+	}
+
+	/**
+	 * true if the jdbc url names an AWS credentials provider (CredentialsProvider=.., or the older AwsCredentialsProviderClass=..)
+	 */
+	static boolean usesCredentialsProvider(String url) {
+		return url != null && java.util.regex.Pattern.compile("(?i)[;?&/]\\s*(?:AWS)?CredentialsProvider(?:Class)?\\s*=").matcher(url).find();
+	}
+
+	/**
+	 * the jdbc url for messages: the values of secret parameters (session token, secret key, password ..)
+	 * are replaced, so they do not end up in a log file
+	 */
+	static String maskUrl(String url) {
+		if (url == null) {
+			return null;
+		}
+		return url.replaceAll("(?i)((?:SessionToken|SecretAccessKey|Password|PWD|ProxyPassword|ProxyPWD|OidcClientSecret|JwtWebIdentityToken|AwsCredentialsProviderArguments|CredentialsProviderArguments)\\s*=)[^;&]*", "$1********");
+	}
+
 	public static void main(String[] args) {
 		AthenaScanner scanner;
 		if (args.length==0) {
