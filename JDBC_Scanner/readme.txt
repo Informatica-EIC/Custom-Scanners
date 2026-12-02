@@ -6,13 +6,11 @@ useful for situations where the standard edc generic jdbc scanner is not working
 pre-requisite:  java 1.8+ is installed and in system path
 
 to download:-
-- from linux/macos command-line
-	wget -O jdbcCustomScanner.zip https://github.com/Informatica-EIC/Custom-Scanners/blob/master/JDBC_Scanner/packaged/jdbcCustomScanner.zip?raw=true
-- from github
-	https://github.com/Informatica-EIC/Custom-Scanners/blob/master/JDBC_Scanner/packaged/jdbcCustomScanner.zip?raw=true
+- from TSFTP - the most recent version of the JDBC scanner (jdbcCustomScanner-<version>.zip, e.g. jdbcCustomScanner-0.9.3.zip) is in the same folder as the other custom scanners
+	TSFTP Folder Location:  /updates/Catalog_Solutions/Custom_Scanner
 	
 to configure
-- unzip jdbcCustomScanner.zip to any folder you choose (windows/linux/macos)
+- unzip jdbcCustomScanner-<version>.zip (e.g. jdbcCustomScanner-0.9.3.zip) to any folder you choose (windows/linux/macos)
 - edit jdbc.properties (or copy to a name of your choice)
 	add settings for:-
 		- driverClass
