@@ -2,6 +2,16 @@
 
 ## Recent Changes/History
 
+2026/12/02 - v1.1.032
+- passwords and other secrets can be read from an environment variable or a file, so they do not have to be stored in the properties file
+  <br/>e.g. pwd=${env:DENODO_PWD} or pwd=${file:/path/to/file} - see "Passwords and other secrets" below
+  <br/>the placeholders work in any property value, `pwd` can be left empty
+  <br/>the encrypted password (encryptedPwd) is still supported - it only hides the password (the key is part of the scanner), so for scheduled runs use the environment variable or file option
+- the password typed at the prompt is no longer written to the console (when there is no console, e.g. scheduled runs), and the password length is no longer shown
+- the url shown in messages and connection errors is the form written in the properties file (placeholders not resolved), so a secret that is part of the url is not logged
+- scanDenodo.sh: now exits with the exit code of java (for schedulers like cron)
+- the .sh files in the zip always have unix line endings (a zip built on windows could contain files that fail on linux)
+
 2026/12/02 - v1.1.031
 - security updates for 3rd party libraries
   - opencsv version from 5.11 to 5.12.0
@@ -68,11 +78,11 @@ Note:  Marketplace location is not updated, best location is TSFTP
 
 TSFTP Folder Location:
 - /updates/Catalog_Solutions/Custom_Scanner
-  <br/>current and previous versions are added there - e.g. Denodo-Custom-Scanner-1.1.031.zip
+  <br/>current and previous versions are added there - e.g. Denodo-Custom-Scanner-1.1.032.zip
 
 from Informatica Marketplace - click here to download. https://marketplace.informatica.com/listings/cloud/solutions/denodo-scanner-for-edc.html
 
-unzip the downloaded file (e.g. Denodo-Custom-Scanner-1.1.031.zip) & follow the steps below
+unzip the downloaded file (e.g. Denodo-Custom-Scanner-1.1.032.zip) & follow the steps below
 
 ---
 
@@ -109,6 +119,30 @@ unzip the downloaded file (e.g. Denodo-Custom-Scanner-1.1.031.zip) & follow the 
     'Finished'
     ```
     if you use an encryped password - the value of the pwd setting is not used
+
+    note: the encrypted password only hides the password from a casual look at the properties file - the
+    key is part of the scanner, so it is not strong protection. for scheduled (unattended) runs it is better to
+    keep the password out of the properties file, see "Passwords and other secrets" below
+
+#### Passwords and other secrets
+any value in the properties file can refer to an environment variable or a file, so a secret does not have to be stored in the file
+
+| placeholder | replaced with |
+| --- | --- |
+| `${env:NAME}` | the value of the environment variable NAME |
+| `${file:/path/to/file}` | the content of the file (utf-8, the line break at the end is removed) |
+
+```properties
+pwd=${env:DENODO_PWD}
+# or
+pwd=${file:/etc/denodo-scanner/pwd.txt}
+```
+* the environment variable or file must exist - if not, the scanner stops with a message that names the property and the variable/file
+* the values are never written to the console - the url in the output is shown as written in the properties file (with the placeholder)
+* use `/` in a file path, also on windows (a `\` in a .properties file is an escape character)
+* a file used for a secret should only be readable by the user that runs the scanner
+* a placeholder can also be part of a longer value, for example inside the `URL`
+* `pwd` can be empty or left out - an empty password is then used
 
 3 - edit (or copy/clone) denodo.properties - used to control the scanner process
 

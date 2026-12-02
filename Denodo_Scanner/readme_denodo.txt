@@ -1,6 +1,16 @@
 Version History/Changes for Denodo Scanner
 ------------------------------------------
 
+2026/12/02 - v1.1.032
+- passwords and other secrets can be read from an environment variable or a file, so they do not have to be stored in the properties file
+  e.g. pwd=${env:DENODO_PWD} or pwd=${file:/path/to/file} - see "Passwords and other secrets" below
+  the placeholders work in any property value, `pwd` can be left empty
+  the encrypted password (encryptedPwd) is still supported - it only hides the password (the key is part of the scanner), so for scheduled runs use the environment variable or file option
+- the password typed at the prompt is no longer written to the console (when there is no console, e.g. scheduled runs), and the password length is no longer shown
+- the url shown in messages and connection errors is the form written in the properties file (placeholders not resolved), so a secret that is part of the url is not logged
+- scanDenodo.sh: now exits with the exit code of java (for schedulers like cron)
+- the .sh files in the zip always have unix line endings (a zip built on windows could contain files that fail on linux)
+
 2026/12/02 - v1.1.031
 - security updates for 3rd party libraries
   - opencsv version from 5.11 to 5.12.0

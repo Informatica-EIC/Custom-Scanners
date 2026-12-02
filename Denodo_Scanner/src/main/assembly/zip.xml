@@ -29,11 +29,14 @@
             <source> ${project.basedir}/scanDenodo.sh</source>
             <outputDirectory>/</outputDirectory>
 			<fileMode>0755</fileMode>
+			<!-- always unix line endings in the zip, whatever the checkout has (CRLF breaks the script on linux) -->
+			<lineEnding>unix</lineEnding>
         </file>
         <file>
             <source> ${project.basedir}/scanDenodo.cmd</source>
             <outputDirectory>/</outputDirectory>
 			<fileMode>0666</fileMode>
+			<lineEnding>dos</lineEnding>
         </file>
     </files>
     <dependencySets>

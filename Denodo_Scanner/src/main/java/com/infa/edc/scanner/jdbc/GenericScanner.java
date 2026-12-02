@@ -36,6 +36,8 @@ public class GenericScanner implements IJdbcScanner {
     public String propertyFileName;
     public String driverClass;
     public String dbURL;
+    /** the url as written in the properties file (placeholders not resolved) - safe to log */
+    protected String urlAsConfigured;
     public String userName;
     public String pwd;
     public String catalogFilter;
@@ -115,6 +117,41 @@ public class GenericScanner implements IJdbcScanner {
     }
 
     /**
+     * the url to show in messages: the form written in the properties file (placeholders not
+     * resolved), so a secret that is part of the url is never logged
+     */
+    protected String safeUrl(String url) {
+        if (urlAsConfigured != null && url != null && url.equals(dbURL)) {
+            return urlAsConfigured;
+        }
+        return url;
+    }
+
+    /**
+     * print a jdbc connection error. drivers can put the url (and so a secret that is part of it)
+     * in the message, so the url and the password are replaced before printing
+     */
+    private void printConnectionError(SQLException e, String url, String password) {
+        Throwable t = e;
+        int depth = 0;
+        while (t != null && depth < 5) {
+            String msg = String.valueOf(t.getMessage());
+            if (url != null && !url.isEmpty()) {
+                msg = msg.replace(url, safeUrl(url));
+            }
+            if (password != null && password.length() >= 4) {
+                msg = msg.replace(password, "********");
+            }
+            System.out.println("\t" + (depth == 0 ? "" : "caused by ") + t.getClass().getName() + ": " + msg);
+            t = t.getCause();
+            depth++;
+        }
+        for (StackTraceElement el : e.getStackTrace()) {
+            System.out.println("\t\tat " + el);
+        }
+    }
+
+    /**
      * read the property file to get db connection settings
      */
     public GenericScanner(String propertyFile) {
@@ -131,11 +168,18 @@ public class GenericScanner implements IJdbcScanner {
             prop.load(fileInput);
             fileInput.close();
 
+            // keep the url as written - it may contain ${env:..} / ${file:..} placeholders that
+            // resolve to a secret, so only this form is ever logged
+            urlAsConfigured = prop.getProperty("URL");
+            // replace ${env:NAME} and ${file:/path} placeholders (keeps secrets out of the properties file)
+            PropertyValueResolver.resolve(prop);
+
             driverClass = prop.getProperty("driverClass");
             dbURL = prop.getProperty("URL");
 
             userName = prop.getProperty("user");
-            pwd = prop.getProperty("pwd");
+            // pwd is optional - an empty password is used if it is left out
+            pwd = prop.getProperty("pwd", "");
             if (pwd.equals("<prompt>")) {
                 System.out.println("password set to <prompt> for user " + userName + " - waiting for user input...");
                 pwd = getPassword();
@@ -157,13 +201,17 @@ public class GenericScanner implements IJdbcScanner {
 
             System.out.println("scanner settings from:" + propertyFile);
             System.out.println("\tdriver=" + driverClass);
-            System.out.println("\turl=" + dbURL);
+            System.out.println("\turl=" + urlAsConfigured);
             System.out.println("\tuser=" + userName);
-            System.out.println("\tpwd=" + pwd.replaceAll(".", "*"));
+            System.out.println("\tpwd=" + (pwd.isEmpty() ? "(empty)" : "********"));
             System.out.println("\tout folder=" + customMetadataFolder);
             System.out.println("\tcatalog filter=" + catalogFilter);
             System.out.println("\tschemas to exclude=" + excludedSchemas);
 
+        } catch (IllegalStateException e) {
+            // a ${env:..} / ${file:..} placeholder could not be resolved - stop with a clear message
+            System.out.println("ERROR in " + propertyFile + ": " + e.getMessage());
+            throw e;
         } catch (Exception e) {
             System.out.println("error reading properties file: " + propertyFile);
             e.printStackTrace();
@@ -191,15 +239,15 @@ public class GenericScanner implements IJdbcScanner {
 
         // valid driver class - now try the actual connection
         System.out.println(
-                "Step 2: Attempting to connect to database using url=" + url + " using: " + this.getClass().getName());
+                "Step 2: Attempting to connect to database using url=" + safeUrl(url) + " using: " + this.getClass().getName());
         try {
             Connection con = DriverManager.getConnection(url, user, pwd);
             // connection successful - return the connection object
             System.out.println("\tconnection successful!");
             return con;
         } catch (SQLException e) {
-            System.out.println("connection failed for url=" + url + " " + e.getClass().getName() + "");
-            e.printStackTrace();
+            System.out.println("connection failed for url=" + safeUrl(url) + " " + e.getClass().getName() + "");
+            printConnectionError(e, url, pwd);
         }
 
         // something is wrong return null connection
@@ -878,7 +926,6 @@ public class GenericScanner implements IJdbcScanner {
             password = JOptionPane.showConfirmDialog(null, pf, message, JOptionPane.OK_CANCEL_OPTION,
                     JOptionPane.QUESTION_MESSAGE) == JOptionPane.OK_OPTION ? new String(pf.getPassword())
                             : "enter your pwd here....";
-            System.out.println("pwd=" + password);
         } else { // Outside Eclipse IDE (e.g. windows/linux console)
             password = new String(c.readPassword("User password: "));
         }
