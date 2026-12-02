@@ -18,6 +18,12 @@ to configure
 		- user
 		- pwd
 			Note:  if pwd set to <prompt> - then you will be prompted for a password
+			Note:  for scheduled (unattended) runs keep the password out of the properties file:
+				pwd=${env:NAME}              the value of the environment variable NAME
+				pwd=${file:/path/to/file}    the content of a file (use / in the path, also on windows)
+				these placeholders work in any property (e.g. a secret in the URL). values are never written to the console.
+				if the variable or file does not exist, the scanner stops with a message naming it
+				pwd can be empty (or left out) - an empty password is then used
 		- optionally set
 			catalog		(some jdbc drivers you need to specify a catalog, leave blank to start with)
 			schema		(a filter for schemas - empty = all)

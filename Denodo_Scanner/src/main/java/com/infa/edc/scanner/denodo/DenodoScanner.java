@@ -21,6 +21,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+
+import com.infa.edc.scanner.jdbc.PropertyValueResolver;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
@@ -139,6 +141,8 @@ public class DenodoScanner extends GenericScanner {
             prop = new Properties();
             prop.load(fileInput);
             fileInput.close();
+            // same ${env:..} / ${file:..} placeholders as the generic settings (already logged once)
+            PropertyValueResolver.resolve(prop, false);
 
             databaseName = prop.getProperty("denodo.databaseName", "denodo_vdp");
             if (databaseName == null || databaseName.equals("")) {
