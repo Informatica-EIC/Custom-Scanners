@@ -62,9 +62,9 @@ Since Denodo is a virtual layer - we also need to generate the lineage links bac
 
 
 
-## Download the Scanner - from TSFTP, Github or Informatica MarketPlace
+## Download the Scanner - from TSFTP or Informatica MarketPlace
 
-Note:  Marketplace location is not updated, best location is TSFTP or github
+Note:  Marketplace location is not updated, best location is TSFTP
 
 TSFTP Folder Location:
 - /updates/Catalog_Solutions/Custom_Scanner
@@ -72,14 +72,7 @@ TSFTP Folder Location:
 
 from Informatica Marketplace - click here to download. https://marketplace.informatica.com/listings/cloud/solutions/denodo-scanner-for-edc.html
 
-you can download from this link https://github.com/Informatica-EIC/Custom-Scanners/blob/master/Denodo_Scanner/packaged/DenodoScanner.zip?raw=true
-
-or use
-```
-wget -O DenodoScanner.zip https://github.com/Informatica-EIC/Custom-Scanners/blob/master/Denodo_Scanner/packaged/DenodoScanner.zip?raw=true
-```
-
-unzip the DenodoScanner.zip file & follow the steps below
+unzip the downloaded file (e.g. Denodo-Custom-Scanner-1.1.031.zip) & follow the steps below
 
 ---
 

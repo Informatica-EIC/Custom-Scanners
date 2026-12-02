@@ -7,3 +7,5 @@ target/
 /*out/*.csv
 .classpath
 .project
+# packaged zips are not stored in git - released versions are published on TSFTP
+packaged/

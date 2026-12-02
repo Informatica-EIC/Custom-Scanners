@@ -12,5 +12,6 @@ denodo_local*.properties
 denodo_server*.properties
 test_libs/*
 test*.cmd
-packaged/Denodo-Custom-Scanner-*.zip
+# packaged zips are not stored in git - released versions are published on TSFTP
+packaged/
 Denodo Custom Scanner v*.pdf
