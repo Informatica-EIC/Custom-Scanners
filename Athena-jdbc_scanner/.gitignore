@@ -1,2 +1,4 @@
 /bin/
 *.csv
+# the packaged zip is published on TSFTP, not stored in git
+*.zip
