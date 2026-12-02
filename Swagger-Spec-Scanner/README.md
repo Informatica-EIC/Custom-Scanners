@@ -90,6 +90,10 @@ To create Swagger-Spec-Scanner-Demo-<version>-SNAPSHOT.jar   - version is define
 # History
 ---------
 
+- 2026-December - updated 3rd party libraries
+  - swagger-parser 2.0.24 to 2.1.49 and opencsv 5.3 to 5.12.0, with the libraries they use (jackson, snakeyaml, guava, commons-io, httpclient ..)
+  - the output for the sample specs is unchanged (compared before and after)
+
 - 2022-June - bugfix release
   - https://github.com/Informatica-EIC/Custom-Scanners/issues/43
     NullPointerException found when processing some swagger specs
