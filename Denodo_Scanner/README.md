@@ -2,6 +2,11 @@
 
 ## Recent Changes/History
 
+2026/12/02 - v1.1.031
+- security updates for 3rd party libraries
+  - opencsv version from 5.11 to 5.12.0
+    <br/>this also updates its dependencies: commons-beanutils 1.10.0 to 1.11.0 (CVE-2025-48734), commons-lang3 3.17.0 to 3.18.0 (CVE-2025-48924), commons-text 1.13.0 to 1.13.1, commons-collections4 4.4 to 4.5.0, commons-logging 1.3.4 to 1.3.5
+
 2025/07/03 - v1.1.030
 - feature request #61
   - added 'location_custom_attr' switch to import the folder location to custom attribute to enable bulk export (and filtering).
@@ -63,7 +68,7 @@ Note:  Marketplace location is not updated, best location is TSFTP or github
 
 TSFTP Folder Location:
 - /updates/Catalog_Solutions/Custom_Scanner
-  <br/>current and previous versions are added there - e.g. Denodo-Custom-Scanner-1.1.030.zip
+  <br/>current and previous versions are added there - e.g. Denodo-Custom-Scanner-1.1.031.zip
 
 from Informatica Marketplace - click here to download. https://marketplace.informatica.com/listings/cloud/solutions/denodo-scanner-for-edc.html
 

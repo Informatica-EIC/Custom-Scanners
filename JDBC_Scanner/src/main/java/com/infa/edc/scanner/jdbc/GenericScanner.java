@@ -32,7 +32,7 @@ import com.opencsv.CSVWriter;
  *
  */
 public class GenericScanner implements IJdbcScanner {
-    public static final String version = "0.9.2";
+    public static final String version = "0.9.3";
     public String propertyFileName;
     public String driverClass;
     public String dbURL;
