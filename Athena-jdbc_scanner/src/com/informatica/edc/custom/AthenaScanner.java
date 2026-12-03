@@ -233,6 +233,13 @@ public class AthenaScanner {
 		    while (catalogs.next()) {
 		        catalog = catalogs.getString(1);  //"TABLE_CATALOG"
 		        System.out.println("catalog: "+catalog);
+		        if (!DEFAULT_CATALOG.equalsIgnoreCase(catalog)) {
+		        	// the commands used here (show databases / tables, show create table ..) only work for the default catalog: with 2 or more
+		        	// catalogs athena reports "Unsupported ddl with 2 catalogs". without this check the schemas of the default catalog were
+		        	// created again under the other catalog
+		        	System.out.println("\tWARNING: catalog " + catalog + " skipped - only the default catalog " + DEFAULT_CATALOG + " is scanned (other catalogs, e.g. federated, are not supported yet)");
+		        	continue;
+		        }
 		        createDatabase(catalog);
 		        viewLineage = new AthenaViewLineage(catalog);
 
@@ -282,7 +289,7 @@ public class AthenaScanner {
 				    	System.out.println("\t\tgetting view list using: 'show views in " + schemaName + "' command");
 					    List<String> views = new ArrayList<String>();
 					    try {
-					    	ResultSet viewRs = query("show views in " + quoted(schemaName));
+					    	ResultSet viewRs = query("show views in " + quotedTrino(schemaName));
 					    	while (viewRs.next()) {
 					    		views.add(viewRs.getString(1)); // show views: 1 column
 					    	}
@@ -320,7 +327,7 @@ public class AthenaScanner {
 					        		System.out.println("\t\t\t" + tableName  + " is a view");
 					        		System.out.println("\t\t\textracting create view statement:  "  + "SHOW CREATE VIEW " + schemaName + "." + tableName);
 					        		try {
-						        	tabSQL = query("SHOW CREATE VIEW " + quoted(schemaName) + "." + quoted(tableName));
+						        	tabSQL = query("SHOW CREATE VIEW " + quotedTrino(schemaName) + "." + quotedTrino(tableName));
 							        	while (tabSQL.next()) {
 							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create view: 1 column
 							        	}
@@ -767,6 +774,7 @@ public class AthenaScanner {
 	private Connection con = null;
 	private DatabaseMetaData dbMetaData = null;
 	private static final int MAX_THROTTLE_RETRIES = 8;
+	private static final String DEFAULT_CATALOG = "AwsDataCatalog";
 	private int throttleRetries = 0;
 	private int reconnects = 0;
 	// property credentials.expired.wait.minutes: how long to wait (reconnecting every 30 seconds) for refreshed credentials, default 0 = stop at once
@@ -870,6 +878,14 @@ public class AthenaScanner {
 
 	private static String shortText(String text) {
 		return text.length() > 80 ? text.substring(0, 80) + "..." : text;
+	}
+
+	/**
+	 * a database / view name for the commands that athena runs with the trino parser (show views, show create view): double quotes.
+	 * (the hive style commands - show tables, show create table, describe formatted - use backticks: see quoted)
+	 */
+	private static String quotedTrino(String name) {
+		return "\"" + name.replace("\"", "\"\"") + "\"";
 	}
 
 	/**

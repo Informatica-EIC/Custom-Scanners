@@ -125,6 +125,10 @@ Create a resource to load the metadata
 * Upload the zip file where prompted
 * Click on next, then Save and Run.
 
+### Catalogs
+
+only the default catalog (`AwsDataCatalog`, the Glue data catalog) is scanned. If the account has other catalogs (for example federated data sources), the console shows `WARNING: catalog <name> skipped` - Athena runs the commands used by this scanner (`show databases`, `show tables`, `show create table` ..) for the default catalog only.
+
 ### Throttling and expired credentials
 
 a scan of an account with thousands of tables makes many calls and can take longer than the lifetime of temporary (SSO) credentials:
