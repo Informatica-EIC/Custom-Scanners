@@ -125,6 +125,16 @@ Create a resource to load the metadata
 * Upload the zip file where prompted
 * Click on next, then Save and Run.
 
+### Throttling and expired credentials
+
+a scan of an account with thousands of tables makes many calls and can take longer than the lifetime of temporary (SSO) credentials:
+
+* when Athena throttles a call (`Rate exceeded`) the scanner waits - 1, 2, 4 .. up to 30 seconds - and tries again, up to 8 times; the console shows `throttled by athena`
+* when the credentials have expired the scanner reconnects once (the credentials are read again, so credentials refreshed in the meantime are used) and carries on
+* if they are still expired the scan **stops with exit code 1** - the output files are incomplete and no zip is created - instead of writing tables without columns
+* `credentials.expired.wait.minutes=<n>` (properties file, default 0): wait up to n minutes for refreshed credentials, trying again every 30 seconds - refresh the profile in the credentials file while the scanner waits and the scan continues
+* the end of the console output shows the number of throttling retries and reconnects
+
 ### Lineage for views
 
 the sql of each view (`SHOW CREATE VIEW`) is parsed with [sql-select-parsing](https://github.com/darren-wrigley/sql-select-parsing) (JSqlParser 5.4) once all the schemas of the catalog are scanned.
@@ -211,6 +221,8 @@ Finished
 ## Version history
 
 - v0_6 (2026-12)
+  - names with special characters (e.g. a database named `#$pecialdb`) work: database and table names are quoted in the athena commands; a schema that cannot be read is skipped with a warning instead of stopping the scan
+  - throttled calls (`Rate exceeded`) are retried with a growing wait; expired credentials: reconnect once, then stop the scan with exit code 1 (no more silently writing tables without columns); optional `credentials.expired.wait.minutes`
   - lineage for views: the view sql is parsed (sql-select-parsing, JSqlParser 5.4) and the tables and columns it selects from are linked to the view and its columns (`links.csv`), `parse.view.sql=false` turns it off
   - needs java 11 or newer (JSqlParser 5.4); the zip contains `sqlparsing-0.1.1-SNAPSHOT.jar` and `jsqlparser-5.4.jar` in `lib`
 - v0_5 (2026-12)

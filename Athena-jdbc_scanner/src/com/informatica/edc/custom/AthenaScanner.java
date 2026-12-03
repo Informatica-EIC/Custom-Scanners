@@ -112,6 +112,14 @@ public class AthenaScanner {
 			if (sepProp != null && sepProp.length() > 0) {
 				s3FolderSeparator = sepProp;
 			}
+			String waitProp = prop.getProperty("credentials.expired.wait.minutes");
+			if (waitProp != null && waitProp.trim().length() > 0) {
+				try {
+					credentialsWaitMinutes = Math.max(0, Integer.parseInt(waitProp.trim()));
+				} catch (NumberFormatException nfe) {
+					System.out.println("WARNING: credentials.expired.wait.minutes is not a number - ignored");
+				}
+			}
 			String parseProp = prop.getProperty("parse.view.sql");
 			if (parseProp != null && parseProp.trim().equalsIgnoreCase("false")) {
 				parseViewSql = false;
@@ -208,17 +216,15 @@ public class AthenaScanner {
 			Class.forName(jdbcDriver);  
 			
 			System.out.println("establishing connection to: " + maskUrl(jdbcUrl));
-			Connection con = useCredentialsProvider ? DriverManager.getConnection(jdbcUrl) : DriverManager.getConnection(jdbcUrl, userId, passwd);  
+			connect();
 			System.out.println("Connected!");
 
 			System.out.println("getting database metadata object (con.getMetaData())");
-			DatabaseMetaData dbMetaData = con.getMetaData();
 			
 			String catalog="";
 			// get the catalogs - if any...
 
 
-		    Statement stmntSchems = con.createStatement();
 		    String schemaName="";
 		    String tableName="";
 		    
@@ -234,7 +240,7 @@ public class AthenaScanner {
 		        boolean option1=true;
 		        try {
 			        System.out.println("\tgetting schemas - using 'show databases' command");
-				    schemas = stmntSchems.executeQuery("show databases");
+				    schemas = query("show databases");
 		        } catch (Exception ex) {
 				    option1=false;
 		        	System.out.println("Error getting list of databases using: show databases; " + ex.getMessage());
@@ -256,12 +262,13 @@ public class AthenaScanner {
 		        }
 		        
 		        // schemas will have 0 or more records - but not be null
-			    while(schemas.next()) {
-			    	if (option1) {
-			    		schemaName = schemas.getString(1); // show databases: 1 column (label depends on the driver)
-			    	} else {
-			    		schemaName = schemas.getString("TABLE_SCHEM");			    		
-			    	}
+			    			    // read all the schema names now - a result set from before a reconnect (expired credentials) cannot be read any more
+			    List<String> schemaList = new ArrayList<String>();
+			    while (schemas.next()) {
+			    	schemaList.add(option1 ? schemas.getString(1) : schemas.getString("TABLE_SCHEM")); // show databases: 1 column (label depends on the driver)
+			    }
+			    for (String schemaFromList : schemaList) {
+			    	schemaName = schemaFromList;
 			    	System.out.println("\tschema=" + schemaName);
 			    	
 			    	if (isObjectIncluded(schemaName, schemaIncludeFilters, schemaExcludeFilters)) {
@@ -273,18 +280,31 @@ public class AthenaScanner {
 				    	// get a list of views - they also get listed as tables - so we need to get a list of the 
 				    	// views first so they are not processed 2x (and we can extract the view sql)
 				    	System.out.println("\t\tgetting view list using: 'show views in " + schemaName + "' command");
-					    ResultSet viewRs = con.createStatement().executeQuery("show views in " + schemaName);
 					    List<String> views = new ArrayList<String>();
-					    while (viewRs.next()) {
-					    	views.add(viewRs.getString(1)); // show views: 1 column
+					    try {
+					    	ResultSet viewRs = query("show views in " + quoted(schemaName));
+					    	while (viewRs.next()) {
+					    		views.add(viewRs.getString(1)); // show views: 1 column
+					    	}
+					    } catch (Exception ex) {
+					    	System.out.println("		WARNING: show views in " + schemaName + " failed: " + shortMessage(ex));
 					    }
 					    System.out.println("\t\tviews found: " + views.toString());
 				    	
 				    	System.out.println("\t\tgetting table list using: 'show tables in " + schemaName + "' command");
-					    ResultSet tables = con.createStatement().executeQuery("show tables in " + schemaName);
-					    while(tables.next()) {
+					    List<String> tableList = new ArrayList<String>();
+					    try {
+					    	ResultSet tables = query("show tables in " + quoted(schemaName));
+					    	while (tables.next()) {
+					    		tableList.add(tables.getString(1)); // show tables: 1 column
+					    	}
+					    } catch (Exception ex) {
+					    	// one schema that cannot be read must not stop the scan of the others
+					    	System.out.println("		WARNING: show tables in " + schemaName + " failed - schema skipped: " + shortMessage(ex));
+					    }
+					    for (String tableFromList : tableList) {
 					        //Print
-					    	tableName = tables.getString(1); // show tables: 1 column
+					    	tableName = tableFromList;
 					        System.out.println("\t\t" + tableName);
 					        
 					        if (! isObjectIncluded(tableName, tableIncludeFilters, tableExcludeFilters)) {
@@ -300,7 +320,7 @@ public class AthenaScanner {
 					        		System.out.println("\t\t\t" + tableName  + " is a view");
 					        		System.out.println("\t\t\textracting create view statement:  "  + "SHOW CREATE VIEW " + schemaName + "." + tableName);
 					        		try {
-						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE VIEW " + schemaName + "." + tableName);
+						        	tabSQL = query("SHOW CREATE VIEW " + quoted(schemaName) + "." + quoted(tableName));
 							        	while (tabSQL.next()) {
 							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create view: 1 column
 							        	}
@@ -310,7 +330,7 @@ public class AthenaScanner {
 					        	} else {
 					        		System.out.println("\t\t\textracting create table statement:  "  + "SHOW CREATE TABLE " + schemaName + "." + tableName);
 					        		try {
-						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE TABLE " + schemaName + "." + tableName);
+						        	tabSQL = query("SHOW CREATE TABLE " + quoted(schemaName) + "." + quoted(tableName));
 							        	while (tabSQL.next()) {
 							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create table: 1 column
 							        	}
@@ -322,7 +342,7 @@ public class AthenaScanner {
 					        			String reason = shortMessage(ex);
 					        			System.out.println("\t\t\tWARNING: SHOW CREATE TABLE failed: " + reason);
 					        			createTableFailed++;
-					        			List<String> describe = describeFormatted(con, schemaName, tableName);
+					        			List<String> describe = describeFormatted(schemaName, tableName);
 					        			if (describe != null) {
 					        				s3Location = locationFromDescribe(describe);
 					        				viewBuf.setLength(0);
@@ -360,7 +380,7 @@ public class AthenaScanner {
 						    	
 					        	int colCount=0;
 					        	try {
-								    ResultSet columns = dbMetaData.getColumns(catalog, schemaName, tableName, null);
+								    ResultSet columns = columnsOf(catalog, schemaName, tableName);
 								    while(columns.next()) {
 								    	colCount++;
 						                String columnName = columns.getString("COLUMN_NAME");
@@ -410,6 +430,7 @@ public class AthenaScanner {
 
 		    }  // end loop for each catalog (usually only 1)		    
 
+		    System.out.println("athena calls retried because of throttling: " + throttleRetries + ", reconnects (expired credentials): " + reconnects);
 		    System.out.println("closing athena jdbc connection...");
 		    con.close();  
 		} catch(ClassNotFoundException cne) {
@@ -420,6 +441,9 @@ public class AthenaScanner {
 		} catch(Exception e) { 
 			 	System.out.println(e);
 				e.printStackTrace();
+				if (AthenaRetry.isExpiredCredentials(e)) {
+					System.out.println("the AWS credentials are expired - refresh them (profile / environment variables) and run the scan again");
+				}
 				System.out.println("the scan failed - exiting with exit code 1");
 				System.exit(1);
 		}  
@@ -739,11 +763,128 @@ public class AthenaScanner {
 		return m.length() > 220 ? m.substring(0, 220) + "..." : m;
 	}
 
+	// the jdbc connection and its metadata are fields, so they can be replaced when the credentials expire
+	private Connection con = null;
+	private DatabaseMetaData dbMetaData = null;
+	private static final int MAX_THROTTLE_RETRIES = 8;
+	private int throttleRetries = 0;
+	private int reconnects = 0;
+	// property credentials.expired.wait.minutes: how long to wait (reconnecting every 30 seconds) for refreshed credentials, default 0 = stop at once
+	private int credentialsWaitMinutes = 0;
+	private final java.util.Random random = new java.util.Random();
+
+	private interface JdbcCall<T> {
+		T run() throws java.sql.SQLException;
+	}
+
+	private void connect() throws java.sql.SQLException {
+		con = useCredentialsProvider ? DriverManager.getConnection(jdbcUrl) : DriverManager.getConnection(jdbcUrl, userId, passwd);
+		dbMetaData = con.getMetaData();
+	}
+
+	/** a query on the current connection (see withRetry) */
+	private ResultSet query(String sql) throws java.sql.SQLException {
+		return withRetry(sql, () -> con.createStatement().executeQuery(sql));
+	}
+
+	private ResultSet columnsOf(String catalog, String schema, String table) throws java.sql.SQLException {
+		return withRetry("getColumns " + schema + "." + table, () -> dbMetaData.getColumns(catalog, schema, table, null));
+	}
+
+	/**
+	 * run a jdbc call: when athena throttles (Rate exceeded) wait - longer each time - and try again; when the credentials have expired
+	 * reconnect (the credentials are read again) and try again; if they are still expired the scan is stopped - every other call would
+	 * fail too, and carrying on would write tables without columns
+	 */
+	private <T> T withRetry(String what, JdbcCall<T> call) throws java.sql.SQLException {
+		int throttled = 0;
+		boolean reconnected = false;
+		while (true) {
+			try {
+				return call.run();
+			} catch (java.sql.SQLException ex) {
+				if (AthenaRetry.isThrottled(ex) && throttled < MAX_THROTTLE_RETRIES) {
+					throttled++;
+					throttleRetries++;
+					long wait = AthenaRetry.backoffMillis(throttled, random);
+					System.out.println("\t\t\tthrottled by athena - waiting " + (wait / 1000) + "s, retry " + throttled + " of " + MAX_THROTTLE_RETRIES + " (" + shortText(what) + ")");
+					sleep(wait);
+				} else if (AthenaRetry.isExpiredCredentials(ex) && !reconnected) {
+					reconnected = true;
+					reconnectOrStop();
+				} else if (AthenaRetry.isExpiredCredentials(ex)) {
+					stopCredentialsExpired();
+				} else {
+					throw ex;
+				}
+			}
+		}
+	}
+
+	private void reconnectOrStop() {
+		System.out.println("WARNING: the AWS credentials have expired - reconnecting (the credentials are read again)");
+		long deadline = System.currentTimeMillis() + credentialsWaitMinutes * 60000L;
+		boolean announced = false;
+		while (true) {
+			try {
+				try {
+					if (con != null) {
+						con.close();
+					}
+				} catch (Exception ignore) {
+					// the old connection is not usable anyway
+				}
+				connect();
+				reconnects++;
+				System.out.println("reconnected - the scan continues");
+				return;
+			} catch (Exception ex) {
+				if (AthenaRetry.isExpiredCredentials(ex) && System.currentTimeMillis() < deadline) {
+					if (!announced) {
+						System.out.println("waiting up to " + credentialsWaitMinutes + " minutes for refreshed credentials (update the profile / environment variables) - trying again every 30 seconds");
+						announced = true;
+					}
+					sleep(30000L);
+				} else {
+					System.out.println("could not reconnect: " + shortMessage(ex));
+					stopCredentialsExpired();
+				}
+			}
+		}
+	}
+
+	private void stopCredentialsExpired() {
+		System.out.println("ERROR: the AWS credentials have expired and are still expired after reconnecting.");
+		System.out.println("\tthe scan is stopped (exit code 1): the output files are incomplete and no zip is created.");
+		System.out.println("\trefresh the credentials and run the scan again - or set credentials.expired.wait.minutes=<n> in the properties file, to wait for refreshed credentials during the scan");
+		System.exit(1);
+	}
+
+	private static void sleep(long millis) {
+		try {
+			Thread.sleep(millis);
+		} catch (InterruptedException ie) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	private static String shortText(String text) {
+		return text.length() > 80 ? text.substring(0, 80) + "..." : text;
+	}
+
+	/**
+	 * a database / table name for the athena DDL commands (show tables in .., show create table ..): in backticks, so names with special
+	 * characters (e.g. #$pecialdb) work
+	 */
+	private static String quoted(String name) {
+		return "`" + name.replace("`", "``") + "`";
+	}
+
 	/**
 	 * DESCRIBE FORMATTED <schema>.<table>: one text line per row (null if the command fails)
 	 */
-	private List<String> describeFormatted(Connection con, String schemaName, String tableName) {
-		try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("DESCRIBE FORMATTED " + schemaName + "." + tableName)) {
+	private List<String> describeFormatted(String schemaName, String tableName) {
+		try (ResultSet rs = query("DESCRIBE FORMATTED " + quoted(schemaName) + "." + quoted(tableName))) {
 			List<String> rows = new ArrayList<String>();
 			while (rs.next()) {
 				rows.add(rs.getString(1));
