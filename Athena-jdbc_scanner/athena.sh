@@ -11,7 +11,5 @@ if [ $rc -ne 0 ]; then
    exit $rc
 fi
 
-zip athena_edc_custom.zip athenaObjects.csv athenaTablesViews.csv athenaColumns.csv links.csv
-
 #complete
 echo 'Finished'

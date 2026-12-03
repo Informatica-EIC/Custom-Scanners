@@ -89,18 +89,31 @@ To run the scanner
 
 on linux
 * `./athena.sh`  optionally pass the name of the .properties file to control the scanner default athena.properties
-  - athena.sh will zip the 4 csv files into `athena_edc_custom.zip`
+  - the scanner creates `athena_edc_custom.zip` (the 7 csv files below)
 
 on windows
 * `athena.cmd`  optionally pass the name of the .properties file (default athena.properties)
-  - athena.cmd will zip the 4 csv files into `athena_edc_custom.zip`
+  - the scanner creates `athena_edc_custom.zip` (the 7 csv files below)
 * or directly: `java -cp "athenaScan.jar;lib/*" com.informatica.edc.custom.AthenaScanner <athena.properties>`
 
 CSV output files, for import into EDC:
-* athenaTablesViews.csv - table & view metadata - including view sql for both (for tables it will show the s3 "location"
-* columns.csv           - 1 row per column, with datatype/length/position
-* otherobjects.csv      - 1 row per db/schema (they share attributes so can be in a single file)
-* links.csv             - parent-child relationships between objects
+(same file names as the denodo and jdbc scanners)
+* objects-catalogAndSchemas.csv - 1 row per database/schema
+* objects-tables.csv            - table metadata - for tables the s3 "location" and the DDL (or the DESCRIBE FORMATTED details if SHOW CREATE TABLE is not available)
+* objects-views.csv             - view metadata, including the view sql
+* objects-columns.csv           - 1 row per table column, with datatype/length/position
+* objects-viewColumns.csv       - 1 row per view column
+* links.csv                     - parent-child relationships between objects
+* lineage.csv                   - external lineage from the s3 files / folders to the athena tables and columns (see below)
+
+#### External lineage to the S3 files
+
+each table with an S3 location (`s3://<bucket>/<path>`) is linked to the file / folder it is based on, using the same lineage.csv layout as the denodo scanner:
+* the connection is `s3.<bucket>` (`s3://` is replaced by `s3.`) - create a connection with that name and assign it to the S3 resource that scanned the bucket
+* the object is the path after the bucket, e.g. `files/structured/data.csv`; the table is linked at table level and each column at `<path>/<column>`
+* partition columns are not linked (they are folder names, not columns in the files)
+* xml and json tables (a `.xml` / `.json` location, or tables where SHOW CREATE TABLE fails) are linked at table level only for now - in EDC the files have nested field objects
+* `s3.folder.separator` in the properties file changes the character between the folders (default `/`)
 
 
 Create a resource to load the metadata
@@ -184,6 +197,10 @@ Finished
 
 ## Version history
 
+- v0_5 (2026-12)
+  - external lineage to the S3 files / folders the tables are based on: `lineage.csv`, connection `s3.<bucket>`
+  - the output files use the same names as the denodo and jdbc scanners (`objects-*.csv`); views and view columns are in their own files
+  - the scanner creates `athena_edc_custom.zip` itself (like the denodo scanner) - `athena.sh` / `athena.cmd` no longer need `zip` / PowerShell
 - v0_4 (2026-12)
   - supports the Amazon Athena JDBC driver 4.0.0 (`com.amazon.athena.jdbc.AthenaDriver`, tested with `athena-jdbc-4.0.0-with-dependencies.jar`). It accepts the new `jdbc:athena://Region=..;OutputLocation=..` url and the v2 `jdbc:awsathena://AwsRegion=..;S3OutputLocation=..` url
   - the zip no longer contains a jdbc driver or `log4j.jar` 1.2.17 (the old AthenaJDBC42 2.0.6 driver and log4j contained outdated libraries with known vulnerabilities; the scanner itself does not use log4j) - copy a current Athena JDBC driver to the `lib` folder, so it can be updated at any time without a new scanner zip
@@ -202,7 +219,7 @@ Finished
 ```
 javac --release 8 -cp "lib/*" -d bin src/com/informatica/edc/custom/AthenaScanner.java
 jar cf athenaScan.jar -C bin .
-zip -r edcAthena_Scanner_v0_4.zip athenaScan.jar athena.sh athena.cmd athena.properties Readme.md lib
+zip -r edcAthena_Scanner_v0_5.zip athenaScan.jar athena.sh athena.cmd athena.properties Readme.md lib
 ```
 
 the `lib` folder in the zip contains opencsv 5.12.0 with its dependencies (commons-lang3, commons-text, commons-beanutils, commons-collections, commons-collections4, commons-logging) and no jdbc driver - the scanner loads the driver by its class name, so it is not needed to compile. users add the driver (see above)

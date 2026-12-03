@@ -6,7 +6,7 @@ rem
 rem   credentials (when jdbc.url has CredentialsProvider=DefaultChain - see athena.properties) are the standard AWS ones:
 rem     set AWS_ACCESS_KEY_ID=...        set AWS_SECRET_ACCESS_KEY=...        set AWS_SESSION_TOKEN=...   (temporary credentials only)
 rem     or the credentials file %USERPROFILE%\.aws\credentials (the profile in AWS_PROFILE, default: [default])
-rem   the csv files are written to the current folder and zipped into athena_edc_custom.zip
+rem   the scanner writes the csv files to the current folder and zips them into athena_edc_custom.zip
 
 setlocal
 set "PROPFILE=%~1"
@@ -26,12 +26,6 @@ set RC=%ERRORLEVEL%
 if not %RC%==0 (
    echo the scan failed ^(exit code %RC%^)
    exit /b %RC%
-)
-
-powershell -NoProfile -Command "Compress-Archive -Force -Path athenaObjects.csv,athenaTablesViews.csv,athenaColumns.csv,links.csv -DestinationPath athena_edc_custom.zip"
-if errorlevel 1 (
-   echo could not create athena_edc_custom.zip
-   exit /b 1
 )
 
 echo Finished: athena_edc_custom.zip
