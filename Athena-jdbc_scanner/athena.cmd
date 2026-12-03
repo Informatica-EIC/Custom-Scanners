@@ -1,7 +1,7 @@
 @echo off
 rem Athena scanner - windows launcher
 rem   usage:  athena.cmd [propertyFile]      (default: athena.properties)
-rem   needs java 1.8 or newer: JAVA_HOME is used when it is set, otherwise java must be in the PATH
+rem   needs java 11 or newer: JAVA_HOME is used when it is set, otherwise java must be in the PATH
 rem
 rem   credentials (when jdbc.url has CredentialsProvider=DefaultChain - see athena.properties) are the standard AWS ones:
 rem     set AWS_ACCESS_KEY_ID=...        set AWS_SECRET_ACCESS_KEY=...        set AWS_SESSION_TOKEN=...   (temporary credentials only)
