@@ -139,6 +139,11 @@ a scan of an account with thousands of tables makes many calls and can take long
 * `credentials.expired.wait.minutes=<n>` (properties file, default 0): wait up to n minutes for refreshed credentials, trying again every 30 seconds - refresh the profile in the credentials file while the scanner waits and the scan continues
 * the end of the console output shows the number of throttling retries and reconnects
 
+### Speed
+
+* the tables, views and all of their columns of a schema are read with one jdbc call each (`getTables`, `getColumns`) instead of one `getColumns` call (about 2 seconds) per table
+* the `SHOW CREATE TABLE` / `SHOW CREATE VIEW` commands (and the `DESCRIBE FORMATTED` fallback) run in parallel: `parallel.queries=<n>` (properties file, 1 - 16, default 4); the output is still written in order
+
 ### Lineage for views
 
 the sql of each view (`SHOW CREATE VIEW`) is parsed with [sql-select-parsing](https://github.com/darren-wrigley/sql-select-parsing) (JSqlParser 5.4) once all the schemas of the catalog are scanned.
@@ -225,6 +230,7 @@ Finished
 ## Version history
 
 - v0_6 (2026-12)
+  - faster scans: tables, views and columns are read per schema (not per table) and the create statements run in parallel (`parallel.queries`, default 4)
   - names with special characters (e.g. a database named `#$pecialdb`) work: database and table names are quoted in the athena commands; a schema that cannot be read is skipped with a warning instead of stopping the scan
   - throttled calls (`Rate exceeded`) are retried with a growing wait; expired credentials: reconnect once, then stop the scan with exit code 1 (no more silently writing tables without columns); optional `credentials.expired.wait.minutes`
   - lineage for views: the view sql is parsed (sql-select-parsing, JSqlParser 5.4) and the tables and columns it selects from are linked to the view and its columns (`links.csv`), `parse.view.sql=false` turns it off
