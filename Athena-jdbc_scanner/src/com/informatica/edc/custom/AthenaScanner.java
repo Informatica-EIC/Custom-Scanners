@@ -6,6 +6,7 @@ package com.informatica.edc.custom;
 import java.io.Console;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.sql.Connection;
@@ -15,7 +16,11 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.Properties;
 
 import javax.swing.JOptionPane;
@@ -30,7 +35,7 @@ import com.opencsv.CSVWriter;
  */
 public class AthenaScanner {
 
-    public static final String version="0.4";
+    public static final String version="0.5";
     
     private String jdbcDriver="";
     private String jdbcUrl="";
@@ -47,14 +52,33 @@ public class AthenaScanner {
     private ArrayList<String> tableIncludeFilters = new ArrayList<String>();
     private ArrayList<String> tableExcludeFilters = new ArrayList<String>();
     
-    private String otherObjectCsvName="athenaObjects.csv";
-    private String tabCsvName="athenaTablesViews.csv";
-    private String columnCsvName="athenaColumns.csv";
+    // same file names as the denodo / jdbc scanners
+    private String otherObjectCsvName="objects-catalogAndSchemas.csv";
+    private String tabCsvName="objects-tables.csv";
+    private String viewCsvName="objects-views.csv";
+    private String columnCsvName="objects-columns.csv";
+    private String viewColumnCsvName="objects-viewColumns.csv";
     private String linksCsvName="links.csv";
 	private CSVWriter otherObjWriter = null; 
 	private CSVWriter tableWriter = null; 
+	private CSVWriter viewWriter = null; 
+	private CSVWriter viewColumnWriter = null; 
 	private CSVWriter columnWriter = null; 
 	private CSVWriter linksWriter = null; 
+	// external lineage (s3 file/folder -> athena table), same layout as the denodo scanner
+	private String lineageCsvName="lineage.csv";
+	private String zipName="athena_edc_custom.zip";
+	private CSVWriter lineageWriter = null;
+	private int lineageTables = 0;
+	private int lineageColumns = 0;
+	// the s3 source of the table being processed (null = no lineage): [connection, object key]
+	private String[] currentS3 = null;
+	private Set<String> currentPartitionCols = new HashSet<String>();
+	// true for xml / json tables (nested elements): only the table is linked, not the columns (not supported yet)
+	private boolean currentTableLevelOnly = false;
+	// the object id in the s3 scan is <resource>://<bucket>/<folders>/<file>: the connection is the bucket and the key is the path after it, folders joined with "/".
+	// configurable (s3.folder.separator) in case the connection assignment needs another character between the folders
+	private String s3FolderSeparator = "/";
 
 
 	private String dbType="com.infa.ldm.relational.Database";
@@ -80,6 +104,10 @@ public class AthenaScanner {
 			fileInput.close();
 			
 			jdbcDriver = prop.getProperty("jdbc.driver.class");
+			String sepProp = prop.getProperty("s3.folder.separator");
+			if (sepProp != null && sepProp.length() > 0) {
+				s3FolderSeparator = sepProp;
+			}
 			jdbcUrl =  prop.getProperty("jdbc.url");
 			userId =  prop.getProperty("user");
 			passwd = prop.getProperty("pwd");			
@@ -305,8 +333,12 @@ public class AthenaScanner {
 //					        	System.out.print(viewBuf.toString());
 					        	
 					        	if (isTable) {
+					        		currentS3 = s3Source(s3Location, s3FolderSeparator);
+					        		currentPartitionCols = partitionColumns(viewBuf.toString());
+					        		currentTableLevelOnly = tableLevelOnly(currentS3, viewBuf.toString());
 					        		createTable(catalog, schemaName, tableName, "TABLE", viewBuf.toString(), s3Location);
 					        	} else {
+					        		currentS3 = null;
 					        		createTable(catalog, schemaName, tableName, "VIEW", viewBuf.toString(), "");					        		
 					        	}
 						        
@@ -361,6 +393,7 @@ public class AthenaScanner {
 	
 			    }  // end loop for each schema
 			    System.out.println("finished schemas");
+		    System.out.println("external lineage to s3: " + lineageTables + " tables, " + lineageColumns + " columns (" + lineageCsvName + ")");
 		    if (createTableFailed > 0) {
 		    	System.out.println("tables where SHOW CREATE TABLE failed: " + createTableFailed + " (location and details taken from DESCRIBE FORMATTED for " + createTableFromDescribe + ") - their columns are extracted as usual");
 		    }
@@ -421,15 +454,23 @@ public class AthenaScanner {
 //			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName), ',', CSVWriter.NO_QUOTE_CHARACTER); 
 			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName)); 
 			tableWriter = new CSVWriter(new FileWriter(this.tabCsvName)); 
+			viewWriter = new CSVWriter(new FileWriter(this.viewCsvName)); 
+			viewColumnWriter = new CSVWriter(new FileWriter(this.viewColumnCsvName)); 
 			this.columnWriter = new CSVWriter(new FileWriter(columnCsvName)); 
 			this.linksWriter = new CSVWriter(new FileWriter(this.linksCsvName)); 
+			this.lineageWriter = new CSVWriter(new FileWriter(this.lineageCsvName));
+			lineageWriter.writeNext(new String[]{"Association","From Connection","To Connection","From Object","To Object","com.infa.ldm.etl.ETLContext"});
 			
 			otherObjWriter.writeNext(new String[]{"class","identity","core.name"});
-			tableWriter.writeNext(new String[]{"class","identity","core.name", "com.infa.ldm.relational.ViewStatement", "com.infa.ldm.relational.Location"});
-			columnWriter.writeNext(new String[]{"class","identity","core.name","com.infa.ldm.relational.Datatype"
+			String[] tabHeader = new String[]{"class","identity","core.name", "com.infa.ldm.relational.ViewStatement", "com.infa.ldm.relational.Location"};
+			tableWriter.writeNext(tabHeader);
+			viewWriter.writeNext(tabHeader);
+			String[] colHeader = new String[]{"class","identity","core.name","com.infa.ldm.relational.Datatype"
 												,"com.infa.ldm.relational.DatatypeLength", "com.infa.ldm.relational.Position"
 												, "core.dataSetUuid" 
-											   });
+											   };
+			columnWriter.writeNext(colHeader);
+			viewColumnWriter.writeNext(colHeader);
 			
 			linksWriter.writeNext(new String[]{"association","fromObjectIdentity","toObjectIdentity"});
 			
@@ -449,8 +490,11 @@ public class AthenaScanner {
 		try { 
 			otherObjWriter.close(); 
 			tableWriter.close();
+			viewWriter.close();
+			viewColumnWriter.close();
 			columnWriter.close(); 
 			linksWriter.close();
+			lineageWriter.close();
 		} catch (IOException e) { 
 			// TODO Auto-generated catch block 
 			e.printStackTrace(); 
@@ -461,6 +505,31 @@ public class AthenaScanner {
 
     }
     
+    /**
+     * zip the csv files into athena_edc_custom.zip (flat, no folders) - written in java like the denodo scanner, so it does not depend on a zip tool
+     */
+    private void createZip() {
+    	String[] files = { otherObjectCsvName, tabCsvName, viewCsvName, viewColumnCsvName, columnCsvName, linksCsvName, lineageCsvName };
+    	System.out.println("creating zip file: " + zipName);
+    	try (ZipOutputStream zipOut = new ZipOutputStream(new FileOutputStream(zipName))) {
+    		byte[] buf = new byte[8192];
+    		for (String name : files) {
+    			File f = new File(name);
+    			zipOut.putNextEntry(new ZipEntry(f.getName()));
+    			try (FileInputStream in = new FileInputStream(f)) {
+    				int n;
+    				while ((n = in.read(buf)) >= 0) {
+    					zipOut.write(buf, 0, n);
+    				}
+    			}
+    			zipOut.closeEntry();
+    		}
+    	} catch (IOException e) {
+    		System.out.println("ERROR: could not create " + zipName + ": " + e);
+    		System.exit(1);
+    	}
+    }
+
     private void createDatabase(String dbName) {
     	System.out.println("\tcreating database: " + dbName);
     	
@@ -497,10 +566,14 @@ public class AthenaScanner {
     	try {
     		if (type=="TABLE") {
         		this.tableWriter.writeNext(new String[] {tabType,tabId,table,ddl,location});
+        		if (currentS3 != null) {
+        			lineageWriter.writeNext(new String[] {"core.DataSetDataFlow", currentS3[0], "", currentS3[1], "$etlRes://" + tabId, ""});
+        			lineageTables++;
+        		}
     			this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.SchemaTable",schId,tabId});
     		} else {
     			// there is no location for a view
-        		this.tableWriter.writeNext(new String[] {vewType,tabId,table, ddl, ""});
+        		this.viewWriter.writeNext(new String[] {vewType,tabId,table, ddl, ""});
     			this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.SchemaView",schId,tabId});
     		}
     	} catch (Exception ex) {
@@ -521,9 +594,14 @@ public class AthenaScanner {
     		if (tableType=="TABLE") {
 	    		this.columnWriter.writeNext(new String[] {colType,colId,column,"\""+type+"\"",length, pos, tabId});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.TableColumn",tabId,colId});
+	    		// partition columns are folder names in s3 (year=2024/), not columns in the files
+	    		if (currentS3 != null && !currentTableLevelOnly && !currentPartitionCols.contains(column.toLowerCase())) {
+	    			lineageWriter.writeNext(new String[] {"core.DirectionalDataFlow", currentS3[0], "", currentS3[1] + "/" + column, "$etlRes://" + colId, ""});
+	    			lineageColumns++;
+	    		}
     		} else {
     			// view
-	    		this.columnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos, tabId});
+	    		this.viewColumnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos, tabId});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.ViewViewColumn",tabId,colId});
    			
     		}
@@ -552,6 +630,70 @@ public class AthenaScanner {
 	/**
 	 * @param args
 	 */
+	/**
+	 * the s3 source of a table as [connection, object key] for the external lineage (null if there is none):
+	 * s3://bucket/a/b/orders  ->  connection "s3.bucket", key "a/b/orders" (the path after the bucket: the parent folders joined with the folder separator, then the file or the dataset folder)
+	 */
+	static String[] s3Source(String location, String folderSep) {
+		if (location == null) {
+			return null;
+		}
+		String loc = location.trim();
+		int sep = loc.indexOf("://");
+		if (sep < 0 || !loc.substring(0, sep).toLowerCase().matches("s3[an]?")) {
+			return null;
+		}
+		String scheme = "s3";
+		String rest = loc.substring(sep + 3).replaceAll("/+$", "");
+		int slash = rest.indexOf('/');
+		if (slash <= 0 || slash == rest.length() - 1) {
+			return null; // bucket only: no file / folder to link to
+		}
+		String[] folders = rest.substring(slash + 1).split("/+");
+		StringBuilder key = new StringBuilder();
+		for (int i = 0; i < folders.length - 1; i++) {
+			key.append(folders[i]).append(i < folders.length - 2 ? folderSep : "");
+		}
+		key.append(key.length() > 0 ? "/" : "").append(folders[folders.length - 1]);
+		return new String[] { scheme + "." + rest.substring(0, slash), key.toString() };
+	}
+
+	/**
+	 * xml and json tables (a .xml / .json file, or a table glue created without a serde so SHOW CREATE TABLE failed) have nested elements: only the table is linked for now
+	 */
+	static boolean tableLevelOnly(String[] s3, String ddl) {
+		return (s3 != null && (s3[1].toLowerCase().endsWith(".xml") || s3[1].toLowerCase().endsWith(".json"))) || (ddl != null && ddl.startsWith("-- SHOW CREATE TABLE is not available"));
+	}
+
+	/**
+	 * the (lower case) names of the partition columns in a SHOW CREATE TABLE statement: PARTITIONED BY ( `year` string, `month` string )
+	 */
+	static Set<String> partitionColumns(String ddl) {
+		Set<String> cols = new HashSet<String>();
+		if (ddl == null) {
+			return cols;
+		}
+		int p = ddl.toUpperCase().indexOf("PARTITIONED BY");
+		if (p < 0) {
+			return cols;
+		}
+		int open = ddl.indexOf('(', p);
+		if (open < 0) {
+			return cols;
+		}
+		int depth = 0, end = ddl.length();
+		for (int i = open; i < ddl.length(); i++) {
+			char c = ddl.charAt(i);
+			if (c == '(') depth++;
+			if (c == ')' && --depth == 0) { end = i; break; }
+		}
+		java.util.regex.Matcher m = java.util.regex.Pattern.compile("`([^`]+)`").matcher(ddl.substring(open, end));
+		while (m.find()) {
+			cols.add(m.group(1).toLowerCase());
+		}
+		return cols;
+	}
+
 	/**
 	 * the message of an exception as one short line (for the console, instead of a stack trace)
 	 */
@@ -667,7 +809,9 @@ public class AthenaScanner {
 		}	
 		scanner.initFiles();
 		scanner.run();
-		scanner.closeFiles();
+		if (scanner.closeFiles()) {
+			scanner.createZip();
+		}
 		
 		System.out.println("Finished");
 
