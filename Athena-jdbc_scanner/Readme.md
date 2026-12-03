@@ -22,9 +22,9 @@ to extract the metadata  for an Each athena database.
 
 * because this is a 'custom' scanner - no profiling will be possible
 * exhaustive tests against all types of athena structures have not been completed - errors may be raised during the scan (once found, these can be fixed)
-* view metadata will be extracted, but view sql will not be parsed - lineage will not be available for views (need to validate whether views are even used)
-* complex types (arrays/structs) are un-tested - the should be imported but not flattened
-* lineage to S3 folder(files) is not yet implemented (via custom lineage & connection assignment)
+* the sql of views is parsed to create lineage from the tables / views and columns they select from (see "Lineage for views"); statements the parser cannot handle are reported in the console and the view is imported without lineage
+* complex types (arrays/structs) are un-tested - they should be imported but not flattened
+* lineage to the S3 files the tables are based on is created (`lineage.csv`, resolved by connection assignment - see "External lineage to the S3 files"); tables based on XML / JSON files are linked at the table level only (no column lineage for their nested fields), and the lineage is only as good as the table definition (e.g. a table that mixes regular and partitioned files in one folder may link at the folder level)
 
 
 # EDC configuration
@@ -38,6 +38,7 @@ Create a custom resource type
 * On the left panel, click on the + sign
 * Enter "Athena" as Name, select `com.infa.ldm.relational` as the model 
 * select `com.infa.ldm.relational.Database` and `com.infa.ldm.relational.Schema` as Connection Types
+* in the Connection properties section, set the setting named **ETL Resource** to **Yes** - needed for the lineage created by the scanner: the external lineage to the S3 files (`lineage.csv`, tables / columns linked to the files they are based on) is resolved through the ETL resource connection assignment.
 
 
 Install and Run the Athena Scanner
@@ -124,6 +125,18 @@ Create a resource to load the metadata
 * Upload the zip file where prompted
 * Click on next, then Save and Run.
 
+### Lineage for views
+
+the sql of each view (`SHOW CREATE VIEW`) is parsed with [sql-select-parsing](https://github.com/darren-wrigley/sql-select-parsing) (JSqlParser 5.4) once all the schemas of the catalog are scanned.
+the lineage is written to `links.csv`: `core.DataSetDataFlow` from each table / view the view selects from to the view, and `core.DirectionalDataFlow` from the source columns to the view columns
+(expressions: all the columns used by the expression are linked; `select *` and unqualified columns in joins are resolved with the columns of the scanned tables).
+
+* names without a schema belong to the schema of the view; names with a schema but no catalog use the catalog being scanned
+* links are only written between objects that were scanned - sources in schemas excluded by the filters (or in other catalogs) are listed in the console, with no link
+* views that cannot be parsed (the console shows the parser message) are imported without lineage; the scan does not fail
+* set `parse.view.sql=false` in the properties file to turn it off
+* the console shows a summary: `view lineage: n views parsed, n without lineage, n table links, n column links, n column sources not linked`
+
 ### Sample output
 -----------------
 
@@ -136,7 +149,7 @@ AthenaScanner 0.1 initializing properties from: athena.properties
 password set to <prompt> for user *************** - waiting for user input...
 User password:
    jdbc driver=com.simba.athena.jdbc.Driver
-      jdbc url=jdbc:awsathena://AwsRegion=us-west-2;S3OutputLocation=s3://aws-athena-query-results-595425154981-us-west-2
+      jdbc url=jdbc:awsathena://AwsRegion=us-west-2;S3OutputLocation=s3://aws-athena-query-results-<account-id>-us-west-2
           user=####################
            pwd=****************************************
 Include/Exclude settings
@@ -146,7 +159,7 @@ Include/Exclude settings
         tables exclude  filters=none - no tables will be excluded (except for table.include.filter settings)
 Initializing output files
 Initializing jdbc driver class: com.simba.athena.jdbc.Driver
-establishing connection to: jdbc:awsathena://AwsRegion=us-west-2;S3OutputLocation=s3://aws-athena-query-results-595425154981-us-west-2
+establishing connection to: jdbc:awsathena://AwsRegion=us-west-2;S3OutputLocation=s3://aws-athena-query-results-<account-id>-us-west-2
 log4j:WARN No appenders could be found for logger (com.simba.athena.amazonaws.AmazonWebServiceClient).
 log4j:WARN Please initialize the log4j system properly.
 log4j:WARN See http://logging.apache.org/log4j/1.2/faq.html#noconfig for more info.
@@ -197,6 +210,9 @@ Finished
 
 ## Version history
 
+- v0_6 (2026-12)
+  - lineage for views: the view sql is parsed (sql-select-parsing, JSqlParser 5.4) and the tables and columns it selects from are linked to the view and its columns (`links.csv`), `parse.view.sql=false` turns it off
+  - needs java 11 or newer (JSqlParser 5.4); the zip contains `sqlparsing-0.1.1-SNAPSHOT.jar` and `jsqlparser-5.4.jar` in `lib`
 - v0_5 (2026-12)
   - external lineage to the S3 files / folders the tables are based on: `lineage.csv`, connection `s3.<bucket>`
   - the output files use the same names as the denodo and jdbc scanners (`objects-*.csv`); views and view columns are in their own files
@@ -217,9 +233,9 @@ Finished
 ## Build the zip from source
 
 ```
-javac --release 8 -cp "lib/*" -d bin src/com/informatica/edc/custom/AthenaScanner.java
+javac --release 11 -cp "lib/*" -d bin src/com/informatica/edc/custom/*.java
 jar cf athenaScan.jar -C bin .
-zip -r edcAthena_Scanner_v0_5.zip athenaScan.jar athena.sh athena.cmd athena.properties Readme.md lib
+zip -r edcAthena_Scanner_v0_6.zip athenaScan.jar athena.sh athena.cmd athena.properties Readme.md lib
 ```
 
-the `lib` folder in the zip contains opencsv 5.12.0 with its dependencies (commons-lang3, commons-text, commons-beanutils, commons-collections, commons-collections4, commons-logging) and no jdbc driver - the scanner loads the driver by its class name, so it is not needed to compile. users add the driver (see above)
+the `lib` folder in the zip contains sqlparsing 0.1.1 and jsqlparser 5.4 (from the sql-select-parsing project: `mvn package`, jar in `target`), opencsv 5.12.0 with its dependencies (commons-lang3, commons-text, commons-beanutils, commons-collections, commons-collections4, commons-logging) and no jdbc driver - the scanner loads the driver by its class name, so it is not needed to compile. users add the driver (see above)

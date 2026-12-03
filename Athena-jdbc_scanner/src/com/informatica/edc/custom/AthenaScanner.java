@@ -35,7 +35,7 @@ import com.opencsv.CSVWriter;
  */
 public class AthenaScanner {
 
-    public static final String version="0.5";
+    public static final String version="0.6";
     
     private String jdbcDriver="";
     private String jdbcUrl="";
@@ -79,6 +79,10 @@ public class AthenaScanner {
 	// the object id in the s3 scan is <resource>://<bucket>/<folders>/<file>: the connection is the bucket and the key is the path after it, folders joined with "/".
 	// configurable (s3.folder.separator) in case the connection assignment needs another character between the folders
 	private String s3FolderSeparator = "/";
+	// lineage for views: the view sql is parsed (sql-select-parsing) - property parse.view.sql=false turns it off
+	private boolean parseViewSql = true;
+	// objects / columns / view sql of the catalog being scanned, resolved to lineage links after all its schemas were scanned
+	private AthenaViewLineage viewLineage = null;
 
 
 	private String dbType="com.infa.ldm.relational.Database";
@@ -107,6 +111,10 @@ public class AthenaScanner {
 			String sepProp = prop.getProperty("s3.folder.separator");
 			if (sepProp != null && sepProp.length() > 0) {
 				s3FolderSeparator = sepProp;
+			}
+			String parseProp = prop.getProperty("parse.view.sql");
+			if (parseProp != null && parseProp.trim().equalsIgnoreCase("false")) {
+				parseViewSql = false;
 			}
 			jdbcUrl =  prop.getProperty("jdbc.url");
 			userId =  prop.getProperty("user");
@@ -220,6 +228,7 @@ public class AthenaScanner {
 		        catalog = catalogs.getString(1);  //"TABLE_CATALOG"
 		        System.out.println("catalog: "+catalog);
 		        createDatabase(catalog);
+		        viewLineage = new AthenaViewLineage(catalog);
 
 		        ResultSet schemas=null;
 		        boolean option1=true;
@@ -393,6 +402,7 @@ public class AthenaScanner {
 	
 			    }  // end loop for each schema
 			    System.out.println("finished schemas");
+			    writeViewLineage();
 		    System.out.println("external lineage to s3: " + lineageTables + " tables, " + lineageColumns + " columns (" + lineageCsvName + ")");
 		    if (createTableFailed > 0) {
 		    	System.out.println("tables where SHOW CREATE TABLE failed: " + createTableFailed + " (location and details taken from DESCRIBE FORMATTED for " + createTableFromDescribe + ") - their columns are extracted as usual");
@@ -564,6 +574,7 @@ public class AthenaScanner {
     	String tabId = schId + "/" + table;
     	
     	try {
+    		viewLineage.addObject(schema, table);
     		if (type=="TABLE") {
         		this.tableWriter.writeNext(new String[] {tabType,tabId,table,ddl,location});
         		if (currentS3 != null) {
@@ -573,6 +584,7 @@ public class AthenaScanner {
     			this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.SchemaTable",schId,tabId});
     		} else {
     			// there is no location for a view
+        		viewLineage.addView(schema, table, ddl);
         		this.viewWriter.writeNext(new String[] {vewType,tabId,table, ddl, ""});
     			this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.SchemaView",schId,tabId});
     		}
@@ -584,7 +596,28 @@ public class AthenaScanner {
     }
 
     
+    // links for the views of the catalog: the tables and columns the view sql selects from -> the view and its columns
+    private void writeViewLineage() {
+    	if (!parseViewSql || viewLineage == null) {
+    		return;
+    	}
+    	System.out.println("	parsing the sql of the views for lineage");
+    	try {
+    		for (String[] link : viewLineage.analyze()) {
+    			linksWriter.writeNext(link);
+    		}
+    	} catch (Throwable t) {
+    		// lineage is extra information - a problem here must not fail the scan
+    		System.out.println("WARNING: view lineage failed: " + t);
+    		t.printStackTrace();
+    	}
+    	System.out.println("view lineage: " + viewLineage.viewsAnalyzed + " views parsed, " + viewLineage.viewsFailed + " without lineage, "
+    			+ viewLineage.tableLinks + " table links, " + viewLineage.columnLinks + " column links, "
+    			+ viewLineage.unresolvedSources + " column sources not linked (" + linksCsvName + ")");
+    }
+
     private void createColumn(String dbName, String schema, String table, String tableType, String column, String type, String length, String pos) {
+    	viewLineage.addColumn(schema, table, column);
     	
     	String schId = dbName + "/" + schema;
     	String tabId = schId + "/" + table;
