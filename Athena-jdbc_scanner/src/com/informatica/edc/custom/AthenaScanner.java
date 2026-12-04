@@ -391,6 +391,7 @@ public class AthenaScanner {
 						System.out.println("\t\t\tcolumns extracted: " + colCount);
 					}  // end for each table
 					System.out.println("finished tables");
+					flushOutputs();   // so the files can be inspected if a later schema fails
 					    
 			    	} // end of schema filter
 	
@@ -861,6 +862,21 @@ public class AthenaScanner {
 
 	private static String shortText(String text) {
 		return text.length() > 80 ? text.substring(0, 80) + "..." : text;
+	}
+
+	/** write what was collected so far to the csv files (after each schema), so a scan that stops later leaves usable partial results */
+	private void flushOutputs() {
+		try {
+			otherObjWriter.flush();
+			tableWriter.flush();
+			viewWriter.flush();
+			viewColumnWriter.flush();
+			columnWriter.flush();
+			linksWriter.flush();
+			lineageWriter.flush();
+		} catch (Exception ex) {
+			System.out.println("WARNING: could not flush the output files: " + ex.getMessage());
+		}
 	}
 
 	/** what SHOW CREATE TABLE / VIEW (or DESCRIBE FORMATTED) returned for a table - read by a worker thread, written to the output by the main thread */
