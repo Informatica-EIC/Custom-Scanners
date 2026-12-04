@@ -244,9 +244,14 @@ public class AthenaScanner {
 		    String tableName="";
 		    
 			System.out.println("getting catalogs:  DatabaseMetaData.getCatalogs()");
-			ResultSet catalogs = dbMetaData.getCatalogs();
-		    while (catalogs.next()) {
-		        catalog = catalogs.getString(1);  //"TABLE_CATALOG"
+			List<String> catalogList = new ArrayList<String>();
+			try (ResultSet catalogs = dbMetaData.getCatalogs()) {
+				while (catalogs.next()) {
+					catalogList.add(catalogs.getString(1));  //"TABLE_CATALOG"
+				}
+			}
+		    for (String catalogFromList : catalogList) {
+		        catalog = catalogFromList;
 		        System.out.println("catalog: "+catalog);
 		        if (!DEFAULT_CATALOG.equalsIgnoreCase(catalog)) {
 		        	// the commands used here (show databases / tables, show create table ..) only work for the default catalog: with 2 or more
@@ -289,6 +294,7 @@ public class AthenaScanner {
 			    while (schemas.next()) {
 			    	schemaList.add(option1 ? schemas.getString(1) : schemas.getString("TABLE_SCHEM")); // show databases: 1 column (label depends on the driver)
 			    }
+			    schemas.close();
 			    for (String schemaFromList : schemaList) {
 			    	schemaName = schemaFromList;
 			    	System.out.println("\tschema=" + schemaName);
@@ -765,7 +771,16 @@ public class AthenaScanner {
 
 	/** a query on the current connection (see withRetry) */
 	private ResultSet query(String sql) throws java.sql.SQLException {
-		return withRetry(sql, () -> con.createStatement().executeQuery(sql));
+		return withRetry(sql, () -> {
+			Statement statement = con.createStatement();
+			try {
+				statement.closeOnCompletion();   // closed with the result set - open statements use up the connections of the aws client
+				return statement.executeQuery(sql);
+			} catch (java.sql.SQLException | RuntimeException ex) {
+				statement.close();
+				throw ex;
+			}
+		});
 	}
 
 	private ResultSet columnsOf(String catalog, String schema, String table) throws java.sql.SQLException {
@@ -895,9 +910,10 @@ public class AthenaScanner {
 			d.log.add("\t\t\t" + tableName + " is a view");
 			d.log.add("\t\t\textracting create view statement:  SHOW CREATE VIEW " + schemaName + "." + tableName);
 			try {
-				ResultSet rs = query("SHOW CREATE VIEW " + quotedTrino(schemaName) + "." + quotedTrino(tableName));
-				while (rs.next()) {
-					buf.append(rs.getString(1) + "\n"); // show create view: 1 column
+				try (ResultSet rs = query("SHOW CREATE VIEW " + quotedTrino(schemaName) + "." + quotedTrino(tableName))) {
+					while (rs.next()) {
+						buf.append(rs.getString(1) + "\n"); // show create view: 1 column
+					}
 				}
 			} catch (Exception ex) {
 				d.log.add("\t\t\tWARNING: SHOW CREATE VIEW failed: " + shortMessage(ex));
@@ -906,9 +922,10 @@ public class AthenaScanner {
 		} else {
 			d.log.add("\t\t\textracting create table statement:  SHOW CREATE TABLE " + schemaName + "." + tableName);
 			try {
-				ResultSet rs = query("SHOW CREATE TABLE " + quoted(schemaName) + "." + quoted(tableName));
-				while (rs.next()) {
-					buf.append(rs.getString(1) + "\n"); // show create table: 1 column
+				try (ResultSet rs = query("SHOW CREATE TABLE " + quoted(schemaName) + "." + quoted(tableName))) {
+					while (rs.next()) {
+						buf.append(rs.getString(1) + "\n"); // show create table: 1 column
+					}
 				}
 				d.ddl = buf.toString();
 				d.location = extractLocation(d.ddl);
@@ -1007,18 +1024,20 @@ public class AthenaScanner {
 	private void legacyObjects(String schemaName, Set<String> views, List<String> tableList) {
 		System.out.println("\t\tgetting view list using: 'show views in " + schemaName + "' command");
 		try {
-			ResultSet viewRs = query("show views in " + quotedTrino(schemaName));
-			while (viewRs.next()) {
-				views.add(viewRs.getString(1)); // show views: 1 column
+			try (ResultSet viewRs = query("show views in " + quotedTrino(schemaName))) {
+				while (viewRs.next()) {
+					views.add(viewRs.getString(1)); // show views: 1 column
+				}
 			}
 		} catch (Exception ex) {
 			System.out.println("\t\tWARNING: show views in " + schemaName + " failed: " + shortMessage(ex));
 		}
 		System.out.println("\t\tgetting table list using: 'show tables in " + schemaName + "' command");
 		try {
-			ResultSet tables = query("show tables in " + quoted(schemaName));
-			while (tables.next()) {
-				tableList.add(tables.getString(1)); // show tables: 1 column
+			try (ResultSet tables = query("show tables in " + quoted(schemaName))) {
+				while (tables.next()) {
+					tableList.add(tables.getString(1)); // show tables: 1 column
+				}
 			}
 		} catch (Exception ex) {
 			// one schema that cannot be read must not stop the scan of the others
