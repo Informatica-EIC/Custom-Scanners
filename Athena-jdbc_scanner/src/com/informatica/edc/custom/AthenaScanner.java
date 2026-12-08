@@ -7,7 +7,9 @@ import java.io.Console;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -467,13 +469,13 @@ public class AthenaScanner {
     	 
 		try { 
 //			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName), ',', CSVWriter.NO_QUOTE_CHARACTER); 
-			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName)); 
-			tableWriter = new CSVWriter(new FileWriter(this.tabCsvName)); 
-			viewWriter = new CSVWriter(new FileWriter(this.viewCsvName)); 
-			viewColumnWriter = new CSVWriter(new FileWriter(this.viewColumnCsvName)); 
-			this.columnWriter = new CSVWriter(new FileWriter(columnCsvName)); 
-			this.linksWriter = new CSVWriter(new FileWriter(this.linksCsvName)); 
-			this.lineageWriter = new CSVWriter(new FileWriter(this.lineageCsvName));
+			otherObjWriter = new CSVWriter(utf8Writer(otherObjectCsvName)); 
+			tableWriter = new CSVWriter(utf8Writer(this.tabCsvName)); 
+			viewWriter = new CSVWriter(utf8Writer(this.viewCsvName)); 
+			viewColumnWriter = new CSVWriter(utf8Writer(this.viewColumnCsvName)); 
+			this.columnWriter = new CSVWriter(utf8Writer(columnCsvName)); 
+			this.linksWriter = new CSVWriter(utf8Writer(this.linksCsvName)); 
+			this.lineageWriter = new CSVWriter(utf8Writer(this.lineageCsvName));
 			lineageWriter.writeNext(new String[]{"Association","From Connection","To Connection","From Object","To Object","com.infa.ldm.etl.ETLContext"});
 			
 			otherObjWriter.writeNext(new String[]{"class","identity","core.name"});
@@ -482,8 +484,7 @@ public class AthenaScanner {
 			viewWriter.writeNext(tabHeader);
 			String[] colHeader = new String[]{"class","identity","core.name","com.infa.ldm.relational.Datatype"
 												,"com.infa.ldm.relational.DatatypeLength", "com.infa.ldm.relational.Position"
-												, "core.dataSetUuid" 
-											   };
+											   };   // no uuid columns (core.dataSetUuid): edc creates them
 			columnWriter.writeNext(colHeader);
 			viewColumnWriter.writeNext(colHeader);
 			
@@ -621,6 +622,11 @@ public class AthenaScanner {
     			+ viewLineage.unresolvedSources + " column sources not linked (" + linksCsvName + ")");
     }
 
+    /** the csv files are utf-8: FileWriter uses the platform charset (windows-1252) and replaces characters like chinese names with ? */
+    private static Writer utf8Writer(String fileName) throws IOException {
+    	return new OutputStreamWriter(new FileOutputStream(fileName), StandardCharsets.UTF_8);
+    }
+
     private void createColumn(String dbName, String schema, String table, String tableType, String column, String type, String length, String pos) {
     	viewLineage.addColumn(schema, table, column);
     	
@@ -630,7 +636,7 @@ public class AthenaScanner {
     	
     	try {
     		if (tableType=="TABLE") {
-	    		this.columnWriter.writeNext(new String[] {colType,colId,column,"\""+type+"\"",length, pos, tabId});
+	    		this.columnWriter.writeNext(new String[] {colType,colId,column,"\""+type+"\"",length, pos});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.TableColumn",tabId,colId});
 	    		// partition columns are folder names in s3 (year=2024/), not columns in the files
 	    		if (currentS3 != null && !currentTableLevelOnly && !currentPartitionCols.contains(column.toLowerCase())) {
@@ -639,7 +645,7 @@ public class AthenaScanner {
 	    		}
     		} else {
     			// view
-	    		this.viewColumnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos, tabId});
+	    		this.viewColumnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.ViewViewColumn",tabId,colId});
    			
     		}

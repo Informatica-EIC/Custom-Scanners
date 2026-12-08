@@ -230,6 +230,7 @@ Finished
 ## Version history
 
 - v0_6 (2026-12)
+  - the csv files no longer contain the uuid column (`core.dataSetUuid`) - EDC creates it
   - faster scans: tables, views and columns are read per schema (not per table) and the create statements run in parallel (`parallel.queries`, default 4)
   - names with special characters (e.g. a database named `#$pecialdb`) work: database and table names are quoted in the athena commands; a schema that cannot be read is skipped with a warning instead of stopping the scan
   - throttled calls (`Rate exceeded`) are retried with a growing wait; expired credentials: reconnect once, then stop the scan with exit code 1 (no more silently writing tables without columns); optional `credentials.expired.wait.minutes`

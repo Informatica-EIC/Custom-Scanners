@@ -175,19 +175,24 @@ class AthenaViewLineage {
         return links;
     }
 
-    /** identity of a source column given as catalog.schema.table.column - null when it was not scanned */
+    /**
+     * identity of a source column given as catalog.schema.table.column - null when it was not scanned.
+     * names can contain dots (a schema opensource.adobe, a column "da."): every dot is tried as the split between the table and
+     * the column, from the right, until a scanned table has that column
+     */
     private String columnId(String source) {
-        int dot = source.lastIndexOf('.');
-        if (dot < 0) {
-            return null;
+        for (int dot = source.lastIndexOf('.'); dot > 0; dot = source.lastIndexOf('.', dot - 1)) {
+            String tableKey = source.substring(0, dot).toLowerCase(Locale.ROOT);
+            String tableId = objectIds.get(tableKey);
+            Map<String, String> cols = columns.get(tableKey);
+            if (tableId == null || cols == null) {
+                continue;
+            }
+            String column = cols.get(source.substring(dot + 1).toLowerCase(Locale.ROOT));
+            if (column != null) {
+                return tableId + "/" + column;
+            }
         }
-        String tableKey = source.substring(0, dot).toLowerCase(Locale.ROOT);
-        String tableId = objectIds.get(tableKey);
-        Map<String, String> cols = columns.get(tableKey);
-        if (tableId == null || cols == null) {
-            return null;
-        }
-        String column = cols.get(source.substring(dot + 1).toLowerCase(Locale.ROOT));
-        return column == null ? null : tableId + "/" + column;
+        return null;
     }
 }
