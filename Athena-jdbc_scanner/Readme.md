@@ -235,6 +235,7 @@ Finished
   - names with special characters (e.g. a database named `#$pecialdb`) work: database and table names are quoted in the athena commands; a schema that cannot be read is skipped with a warning instead of stopping the scan
   - throttled calls (`Rate exceeded`) are retried with a growing wait; expired credentials: reconnect once, then stop the scan with exit code 1 (no more silently writing tables without columns); optional `credentials.expired.wait.minutes`
   - lineage for views: the view sql is parsed (sql-select-parsing, JSqlParser 5.4) and the tables and columns it selects from are linked to the view and its columns (`links.csv`), `parse.view.sql=false` turns it off
+  - the view parser reads the Trino types `CAST(x AS ROW(..) / array(..) / map(..))`; names with dots (a schema `opensource.adobe`, a column `abc.`) are linked correctly
   - needs java 11 or newer (JSqlParser 5.4); the zip contains `sqlparsing-0.1.1-SNAPSHOT.jar` and `jsqlparser-5.4.jar` in `lib`
 - v0_5 (2026-12)
   - external lineage to the S3 files / folders the tables are based on: `lineage.csv`, connection `s3.<bucket>`
