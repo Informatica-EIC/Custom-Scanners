@@ -7,7 +7,9 @@ import java.io.Console;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -17,6 +19,13 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.List;
 import java.util.Set;
 import java.util.zip.ZipEntry;
@@ -111,6 +120,22 @@ public class AthenaScanner {
 			String sepProp = prop.getProperty("s3.folder.separator");
 			if (sepProp != null && sepProp.length() > 0) {
 				s3FolderSeparator = sepProp;
+			}
+			String waitProp = prop.getProperty("credentials.expired.wait.minutes");
+			if (waitProp != null && waitProp.trim().length() > 0) {
+				try {
+					credentialsWaitMinutes = Math.max(0, Integer.parseInt(waitProp.trim()));
+				} catch (NumberFormatException nfe) {
+					System.out.println("WARNING: credentials.expired.wait.minutes is not a number - ignored");
+				}
+			}
+			String parallelProp = prop.getProperty("parallel.queries");
+			if (parallelProp != null && parallelProp.trim().length() > 0) {
+				try {
+					parallelQueries = Math.min(16, Math.max(1, Integer.parseInt(parallelProp.trim())));
+				} catch (NumberFormatException nfe) {
+					System.out.println("WARNING: parallel.queries is not a number - ignored");
+				}
 			}
 			String parseProp = prop.getProperty("parse.view.sql");
 			if (parseProp != null && parseProp.trim().equalsIgnoreCase("false")) {
@@ -208,25 +233,35 @@ public class AthenaScanner {
 			Class.forName(jdbcDriver);  
 			
 			System.out.println("establishing connection to: " + maskUrl(jdbcUrl));
-			Connection con = useCredentialsProvider ? DriverManager.getConnection(jdbcUrl) : DriverManager.getConnection(jdbcUrl, userId, passwd);  
+			connect();
 			System.out.println("Connected!");
 
 			System.out.println("getting database metadata object (con.getMetaData())");
-			DatabaseMetaData dbMetaData = con.getMetaData();
 			
 			String catalog="";
 			// get the catalogs - if any...
 
 
-		    Statement stmntSchems = con.createStatement();
 		    String schemaName="";
 		    String tableName="";
 		    
 			System.out.println("getting catalogs:  DatabaseMetaData.getCatalogs()");
-			ResultSet catalogs = dbMetaData.getCatalogs();
-		    while (catalogs.next()) {
-		        catalog = catalogs.getString(1);  //"TABLE_CATALOG"
+			List<String> catalogList = new ArrayList<String>();
+			try (ResultSet catalogs = dbMetaData.getCatalogs()) {
+				while (catalogs.next()) {
+					catalogList.add(catalogs.getString(1));  //"TABLE_CATALOG"
+				}
+			}
+		    for (String catalogFromList : catalogList) {
+		        catalog = catalogFromList;
 		        System.out.println("catalog: "+catalog);
+		        if (!DEFAULT_CATALOG.equalsIgnoreCase(catalog)) {
+		        	// the commands used here (show databases / tables, show create table ..) only work for the default catalog: with 2 or more
+		        	// catalogs athena reports "Unsupported ddl with 2 catalogs". without this check the schemas of the default catalog were
+		        	// created again under the other catalog
+		        	System.out.println("\tWARNING: catalog " + catalog + " skipped - only the default catalog " + DEFAULT_CATALOG + " is scanned (other catalogs, e.g. federated, are not supported yet)");
+		        	continue;
+		        }
 		        createDatabase(catalog);
 		        viewLineage = new AthenaViewLineage(catalog);
 
@@ -234,7 +269,7 @@ public class AthenaScanner {
 		        boolean option1=true;
 		        try {
 			        System.out.println("\tgetting schemas - using 'show databases' command");
-				    schemas = stmntSchems.executeQuery("show databases");
+				    schemas = query("show databases");
 		        } catch (Exception ex) {
 				    option1=false;
 		        	System.out.println("Error getting list of databases using: show databases; " + ex.getMessage());
@@ -256,12 +291,14 @@ public class AthenaScanner {
 		        }
 		        
 		        // schemas will have 0 or more records - but not be null
-			    while(schemas.next()) {
-			    	if (option1) {
-			    		schemaName = schemas.getString(1); // show databases: 1 column (label depends on the driver)
-			    	} else {
-			    		schemaName = schemas.getString("TABLE_SCHEM");			    		
-			    	}
+			    			    // read all the schema names now - a result set from before a reconnect (expired credentials) cannot be read any more
+			    List<String> schemaList = new ArrayList<String>();
+			    while (schemas.next()) {
+			    	schemaList.add(option1 ? schemas.getString(1) : schemas.getString("TABLE_SCHEM")); // show databases: 1 column (label depends on the driver)
+			    }
+			    schemas.close();
+			    for (String schemaFromList : schemaList) {
+			    	schemaName = schemaFromList;
 			    	System.out.println("\tschema=" + schemaName);
 			    	
 			    	if (isObjectIncluded(schemaName, schemaIncludeFilters, schemaExcludeFilters)) {
@@ -270,133 +307,99 @@ public class AthenaScanner {
 			    		// good to go for this schema
 				    	createSchema(catalog, schemaName);
 				    	
-				    	// get a list of views - they also get listed as tables - so we need to get a list of the 
-				    	// views first so they are not processed 2x (and we can extract the view sql)
-				    	System.out.println("\t\tgetting view list using: 'show views in " + schemaName + "' command");
-					    ResultSet viewRs = con.createStatement().executeQuery("show views in " + schemaName);
-					    List<String> views = new ArrayList<String>();
-					    while (viewRs.next()) {
-					    	views.add(viewRs.getString(1)); // show views: 1 column
-					    }
-					    System.out.println("\t\tviews found: " + views.toString());
-				    	
-				    	System.out.println("\t\tgetting table list using: 'show tables in " + schemaName + "' command");
-					    ResultSet tables = con.createStatement().executeQuery("show tables in " + schemaName);
-					    while(tables.next()) {
-					        //Print
-					    	tableName = tables.getString(1); // show tables: 1 column
-					        System.out.println("\t\t" + tableName);
-					        
-					        if (! isObjectIncluded(tableName, tableIncludeFilters, tableExcludeFilters)) {
-					        	System.out.println("table not processed:  " + tableName);
-					        } else {
-					        	// is it a table or view
-						        boolean isTable=true;
-					        	ResultSet tabSQL;
-					        	StringBuffer viewBuf = new StringBuffer();
-					        	String s3Location = "";
-					        	if (views.contains(tableName)) {
-					        		isTable=false;  // its a view
-					        		System.out.println("\t\t\t" + tableName  + " is a view");
-					        		System.out.println("\t\t\textracting create view statement:  "  + "SHOW CREATE VIEW " + schemaName + "." + tableName);
-					        		try {
-						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE VIEW " + schemaName + "." + tableName);
-							        	while (tabSQL.next()) {
-							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create view: 1 column
-							        	}
-					        		} catch (Exception ex) {
-					        			System.out.println("\t\t\tWARNING: SHOW CREATE VIEW failed: " + shortMessage(ex));
-					        		}
-					        	} else {
-					        		System.out.println("\t\t\textracting create table statement:  "  + "SHOW CREATE TABLE " + schemaName + "." + tableName);
-					        		try {
-						        	tabSQL = con.createStatement().executeQuery("SHOW CREATE TABLE " + schemaName + "." + tableName);
-							        	while (tabSQL.next()) {
-							        		viewBuf.append(tabSQL.getString(1) + "\n"); // show create table: 1 column
-							        	}
-							        	s3Location = extractLocation(viewBuf.toString());
-							        	System.out.println("\t\t\tLocation=" + s3Location);
-					        		} catch (Exception ex) {
-					        			// SHOW CREATE TABLE is not available for every table: a table created by a glue crawler for an xml file has no serde / input format
-					        			// ("SerDe Library: null") and athena fails with a NullPointerException. DESCRIBE FORMATTED works for those tables
-					        			String reason = shortMessage(ex);
-					        			System.out.println("\t\t\tWARNING: SHOW CREATE TABLE failed: " + reason);
-					        			createTableFailed++;
-					        			List<String> describe = describeFormatted(con, schemaName, tableName);
-					        			if (describe != null) {
-					        				s3Location = locationFromDescribe(describe);
-					        				viewBuf.setLength(0);
-					        				viewBuf.append("-- SHOW CREATE TABLE is not available for this table\n");
-					        				viewBuf.append("-- details from DESCRIBE FORMATTED:\n");
-					        				viewBuf.append(describeDetails(describe));
-					        				createTableFromDescribe++;
-					        				System.out.println("\t\t\tusing DESCRIBE FORMATTED instead, Location=" + s3Location);
-					        			} else {
-					        				viewBuf.setLength(0);
-					        				System.out.println("\t\t\tno DDL / location for this table - its columns are still extracted");
-					        			}
-					        		}
-					        	}
-					   
-//					        	System.out.println("view/tab sql===");
-//					        	System.out.print(viewBuf.toString());
-					        	
-					        	if (isTable) {
-					        		currentS3 = s3Source(s3Location, s3FolderSeparator);
-					        		currentPartitionCols = partitionColumns(viewBuf.toString());
-					        		currentTableLevelOnly = tableLevelOnly(currentS3, viewBuf.toString());
-					        		createTable(catalog, schemaName, tableName, "TABLE", viewBuf.toString(), s3Location);
-					        	} else {
-					        		currentS3 = null;
-					        		createTable(catalog, schemaName, tableName, "VIEW", viewBuf.toString(), "");					        		
-					        	}
-						        
-						        //[TABLE_CAT, TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, 
-						        // DATA_TYPE, TYPE_NAME, COLUMN_SIZE, BUFFER_LENGTH, 
-						        // DECIMAL_DIGITS, NUM_PREC_RADIX, NULLABLE, REMARKS, 
-						        // COLUMN_DEF, SQL_DATA_TYPE, SQL_DATETIME_SUB, CHAR_OCTET_LENGTH, 
-						        // ORDINAL_POSITION, IS_NULLABLE, SCOPE_CATALOG, SCOPE_SCHEMA, SCOPE_TABLE, 
-						        // SOURCE_DATA_TYPE, IS_AUTOINCREMENT, IS_GENERATEDCOLUMN]
-						    	
-					        	int colCount=0;
-					        	try {
-								    ResultSet columns = dbMetaData.getColumns(catalog, schemaName, tableName, null);
-								    while(columns.next()) {
-								    	colCount++;
-						                String columnName = columns.getString("COLUMN_NAME");
-	//					                String datatype = columns.getString("DATA_TYPE");
-						                String typeName = columns.getString("TYPE_NAME");
-						                String columnsize = columns.getString("COLUMN_SIZE");
-						                String decimaldigits = columns.getString("DECIMAL_DIGITS");
-						                String isNullable = columns.getString("IS_NULLABLE");
-						                String remarks = columns.getString("REMARKS");
-						                String def = columns.getString("COLUMN_DEF");
-						                String sqlType = columns.getString("SQL_DATA_TYPE");
-						                String pos = columns.getString("ORDINAL_POSITION");
-						                String scTable = columns.getString("SCOPE_TABLE");
-						                String scCatlg = columns.getString("SCOPE_CATALOG");
-			
-							        	if (isTable) {
-							        		createColumn(catalog, schemaName, tableName, "TABLE", columnName, typeName, columnsize, pos);
-							        	} else {
-							        		createColumn(catalog, schemaName, tableName, "VIEW", columnName, typeName, columnsize, pos);						        		
-							        	}
-						                		
-						                //Printing results
-	//					                System.out.println("\t\t\t" + columnName + " type=" //+ dataTypes.get(datatype) + "|" + 
-	//					                		+ typeName + " size=" + columnsize + " digits=" + decimaldigits + " nulls=" + isNullable
-	//					                		+ " remarks=" + remarks + " def=" + def + " sqlType=" + sqlType
-	//					                		+ " pos=" + pos + " scTable=" + scTable + " scCatlg=" + scCatlg
-	//					                		);
-								    }  // end for each column
-					        	} catch (Exception ex) {
-					        		System.out.println("error extracting column metadata...");
-					        		ex.printStackTrace();
-					        	}
-							    System.out.println("\t\t\tcolumns extracted: " + colCount);
-					        } // if the table should be processed
-					    }  // end for each table
-					    System.out.println("finished tables");
+					// the tables and views of the schema, and all their columns, come from one jdbc call each (getTables / getColumns for
+					// the whole schema): getColumns for each table took about 1.7 seconds per table
+					System.out.println("\t\tgetting the tables and views using jdbc DatabaseMetaData.getTables()");
+					Map<String, String> objectTypes = new LinkedHashMap<String, String>();   // name -> TABLE / VIEW
+					try {
+						objectTypes = schemaObjects(catalog, schemaName);
+					} catch (Exception ex) {
+						System.out.println("\t\tWARNING: getTables for " + schemaName + " failed: " + shortMessage(ex));
+					}
+					Set<String> views = new HashSet<String>();
+					List<String> tableList = new ArrayList<String>();
+					Map<String, List<String[]>> bulkColumns = null;   // table -> columns {name, type, size, position}; null = read them table by table
+					if (!objectTypes.isEmpty()) {
+						for (Map.Entry<String, String> entry : objectTypes.entrySet()) {
+							tableList.add(entry.getKey());
+							if ("VIEW".equalsIgnoreCase(entry.getValue())) {
+								views.add(entry.getKey());
+							}
+						}
+						try {
+							bulkColumns = schemaColumns(catalog, schemaName);
+							if (bulkColumns.isEmpty()) {
+								bulkColumns = null;   // nothing for the whole schema - do not trust it, ask table by table
+							}
+						} catch (Exception ex) {
+							System.out.println("\t\tWARNING: getColumns for " + schemaName + " failed - the columns are read table by table: " + shortMessage(ex));
+						}
+					} else {
+						// drivers where getTables returns nothing (the old v2 driver): show views / show tables
+						legacyObjects(schemaName, views, tableList);
+					}
+					System.out.println("\t\tviews found: " + views.toString());
+					System.out.println("\t\ttables and views: " + tableList.size() + (bulkColumns == null ? "" : ", with columns: " + bulkColumns.size()));
+
+					// 1. the tables / views to process (filters)
+					List<String> toProcess = new ArrayList<String>();
+					for (String tableFromList : tableList) {
+						tableName = tableFromList;
+						System.out.println("\t\t" + tableName);
+						if (! isObjectIncluded(tableName, tableIncludeFilters, tableExcludeFilters)) {
+							System.out.println("table not processed:  " + tableName);
+						} else {
+							toProcess.add(tableName);
+						}
+					}
+
+					// 2. SHOW CREATE TABLE / VIEW (and DESCRIBE FORMATTED when that fails) - several at the same time (parallel.queries)
+					Map<String, Future<TableDetails>> pending = prefetchDetails(schemaName, toProcess, views);
+
+					// 3. write the objects - in the order of the table list, one at a time
+					for (String tableFromList : toProcess) {
+						tableName = tableFromList;
+						boolean isTable = !views.contains(tableName);
+						TableDetails tableDetails = awaitDetails(pending.get(tableName));
+						for (String line : tableDetails.log) {
+							System.out.println(line);
+						}
+						if (tableDetails.ddlFailed) {
+							createTableFailed++;
+						}
+						if (tableDetails.fromDescribe) {
+							createTableFromDescribe++;
+						}
+						StringBuffer viewBuf = new StringBuffer(tableDetails.ddl);
+						String s3Location = tableDetails.location;
+
+						if (isTable) {
+							currentS3 = s3Source(s3Location, s3FolderSeparator);
+							currentPartitionCols = partitionColumns(viewBuf.toString());
+							currentTableLevelOnly = tableLevelOnly(currentS3, viewBuf.toString());
+							createTable(catalog, schemaName, tableName, "TABLE", viewBuf.toString(), s3Location);
+						} else {
+							currentS3 = null;
+							createTable(catalog, schemaName, tableName, "VIEW", viewBuf.toString(), "");
+						}
+
+						int colCount = 0;
+						try {
+							List<String[]> columnRows = bulkColumns != null ? bulkColumns.get(tableName) : tableColumns(catalog, schemaName, tableName);
+							if (columnRows != null) {
+								for (String[] column : columnRows) {   // {name, type, size, position}
+									colCount++;
+									createColumn(catalog, schemaName, tableName, isTable ? "TABLE" : "VIEW", column[0], column[1], column[2], column[3]);
+								}
+							}
+						} catch (Exception ex) {
+							System.out.println("error extracting column metadata...");
+							ex.printStackTrace();
+						}
+						System.out.println("\t\t\tcolumns extracted: " + colCount);
+					}  // end for each table
+					System.out.println("finished tables");
+					flushOutputs();   // so the files can be inspected if a later schema fails
 					    
 			    	} // end of schema filter
 	
@@ -410,6 +413,7 @@ public class AthenaScanner {
 
 		    }  // end loop for each catalog (usually only 1)		    
 
+		    System.out.println("athena calls retried because of throttling: " + throttleRetries + ", reconnects (expired credentials): " + reconnects);
 		    System.out.println("closing athena jdbc connection...");
 		    con.close();  
 		} catch(ClassNotFoundException cne) {
@@ -420,6 +424,9 @@ public class AthenaScanner {
 		} catch(Exception e) { 
 			 	System.out.println(e);
 				e.printStackTrace();
+				if (AthenaRetry.isExpiredCredentials(e)) {
+					System.out.println("the AWS credentials are expired - refresh them (profile / environment variables) and run the scan again");
+				}
 				System.out.println("the scan failed - exiting with exit code 1");
 				System.exit(1);
 		}  
@@ -462,13 +469,13 @@ public class AthenaScanner {
     	 
 		try { 
 //			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName), ',', CSVWriter.NO_QUOTE_CHARACTER); 
-			otherObjWriter = new CSVWriter(new FileWriter(otherObjectCsvName)); 
-			tableWriter = new CSVWriter(new FileWriter(this.tabCsvName)); 
-			viewWriter = new CSVWriter(new FileWriter(this.viewCsvName)); 
-			viewColumnWriter = new CSVWriter(new FileWriter(this.viewColumnCsvName)); 
-			this.columnWriter = new CSVWriter(new FileWriter(columnCsvName)); 
-			this.linksWriter = new CSVWriter(new FileWriter(this.linksCsvName)); 
-			this.lineageWriter = new CSVWriter(new FileWriter(this.lineageCsvName));
+			otherObjWriter = new CSVWriter(utf8Writer(otherObjectCsvName)); 
+			tableWriter = new CSVWriter(utf8Writer(this.tabCsvName)); 
+			viewWriter = new CSVWriter(utf8Writer(this.viewCsvName)); 
+			viewColumnWriter = new CSVWriter(utf8Writer(this.viewColumnCsvName)); 
+			this.columnWriter = new CSVWriter(utf8Writer(columnCsvName)); 
+			this.linksWriter = new CSVWriter(utf8Writer(this.linksCsvName)); 
+			this.lineageWriter = new CSVWriter(utf8Writer(this.lineageCsvName));
 			lineageWriter.writeNext(new String[]{"Association","From Connection","To Connection","From Object","To Object","com.infa.ldm.etl.ETLContext"});
 			
 			otherObjWriter.writeNext(new String[]{"class","identity","core.name"});
@@ -477,8 +484,7 @@ public class AthenaScanner {
 			viewWriter.writeNext(tabHeader);
 			String[] colHeader = new String[]{"class","identity","core.name","com.infa.ldm.relational.Datatype"
 												,"com.infa.ldm.relational.DatatypeLength", "com.infa.ldm.relational.Position"
-												, "core.dataSetUuid" 
-											   };
+											   };   // no uuid columns (core.dataSetUuid): edc creates them
 			columnWriter.writeNext(colHeader);
 			viewColumnWriter.writeNext(colHeader);
 			
@@ -616,6 +622,11 @@ public class AthenaScanner {
     			+ viewLineage.unresolvedSources + " column sources not linked (" + linksCsvName + ")");
     }
 
+    /** the csv files are utf-8: FileWriter uses the platform charset (windows-1252) and replaces characters like chinese names with ? */
+    private static Writer utf8Writer(String fileName) throws IOException {
+    	return new OutputStreamWriter(new FileOutputStream(fileName), StandardCharsets.UTF_8);
+    }
+
     private void createColumn(String dbName, String schema, String table, String tableType, String column, String type, String length, String pos) {
     	viewLineage.addColumn(schema, table, column);
     	
@@ -625,7 +636,7 @@ public class AthenaScanner {
     	
     	try {
     		if (tableType=="TABLE") {
-	    		this.columnWriter.writeNext(new String[] {colType,colId,column,"\""+type+"\"",length, pos, tabId});
+	    		this.columnWriter.writeNext(new String[] {colType,colId,column,"\""+type+"\"",length, pos});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.TableColumn",tabId,colId});
 	    		// partition columns are folder names in s3 (year=2024/), not columns in the files
 	    		if (currentS3 != null && !currentTableLevelOnly && !currentPartitionCols.contains(column.toLowerCase())) {
@@ -634,7 +645,7 @@ public class AthenaScanner {
 	    		}
     		} else {
     			// view
-	    		this.viewColumnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos, tabId});
+	    		this.viewColumnWriter.writeNext(new String[] {vewColType,colId,column,"\""+type+"\"",length, pos});
 	    		this.linksWriter.writeNext(new String[] {"com.infa.ldm.relational.ViewViewColumn",tabId,colId});
    			
     		}
@@ -739,11 +750,328 @@ public class AthenaScanner {
 		return m.length() > 220 ? m.substring(0, 220) + "..." : m;
 	}
 
+	// the jdbc connection and its metadata are fields, so they can be replaced when the credentials expire
+	private volatile Connection con = null;
+	private volatile DatabaseMetaData dbMetaData = null;
+	// several worker threads share the connection: when the credentials expire the first one reconnects, the others use the new connection
+	private volatile int connectionGeneration = 0;
+	private final Object connectionLock = new Object();
+	// property parallel.queries: how many SHOW CREATE TABLE / VIEW commands run at the same time (default 4)
+	private int parallelQueries = 4;
+	private static final int MAX_THROTTLE_RETRIES = 8;
+	private static final String DEFAULT_CATALOG = "AwsDataCatalog";
+	private final AtomicInteger throttleRetries = new AtomicInteger();
+	private int reconnects = 0;
+	// property credentials.expired.wait.minutes: how long to wait (reconnecting every 30 seconds) for refreshed credentials, default 0 = stop at once
+	private int credentialsWaitMinutes = 0;
+	private final java.util.Random random = new java.util.Random();
+
+	private interface JdbcCall<T> {
+		T run() throws java.sql.SQLException;
+	}
+
+	private void connect() throws java.sql.SQLException {
+		con = useCredentialsProvider ? DriverManager.getConnection(jdbcUrl) : DriverManager.getConnection(jdbcUrl, userId, passwd);
+		dbMetaData = con.getMetaData();
+	}
+
+	/** a query on the current connection (see withRetry) */
+	private ResultSet query(String sql) throws java.sql.SQLException {
+		return withRetry(sql, () -> {
+			Statement statement = con.createStatement();
+			try {
+				statement.closeOnCompletion();   // closed with the result set - open statements use up the connections of the aws client
+				return statement.executeQuery(sql);
+			} catch (java.sql.SQLException | RuntimeException ex) {
+				statement.close();
+				throw ex;
+			}
+		});
+	}
+
+	private ResultSet columnsOf(String catalog, String schema, String table) throws java.sql.SQLException {
+		return withRetry("getColumns " + schema + "." + table, () -> dbMetaData.getColumns(catalog, schema, table, null));
+	}
+
+	/**
+	 * run a jdbc call: when athena throttles (Rate exceeded) wait - longer each time - and try again; when the credentials have expired
+	 * reconnect (the credentials are read again) and try again; if they are still expired the scan is stopped - every other call would
+	 * fail too, and carrying on would write tables without columns
+	 */
+	private <T> T withRetry(String what, JdbcCall<T> call) throws java.sql.SQLException {
+		int throttled = 0;
+		boolean reconnected = false;
+		while (true) {
+			int generation = connectionGeneration;
+			try {
+				return call.run();
+			} catch (java.sql.SQLException ex) {
+				if (AthenaRetry.isThrottled(ex) && throttled < MAX_THROTTLE_RETRIES) {
+					throttled++;
+					throttleRetries.incrementAndGet();
+					long wait = AthenaRetry.backoffMillis(throttled, random);
+					System.out.println("\t\t\tthrottled by athena - waiting " + (wait / 1000) + "s, retry " + throttled + " of " + MAX_THROTTLE_RETRIES + " (" + shortText(what) + ")");
+					sleep(wait);
+				} else if (AthenaRetry.isExpiredCredentials(ex) && !reconnected) {
+					reconnected = true;
+					reconnectOrStop(generation);
+				} else if (AthenaRetry.isExpiredCredentials(ex)) {
+					stopCredentialsExpired();
+				} else {
+					throw ex;
+				}
+			}
+		}
+	}
+
+	private void reconnectOrStop(int generation) {
+		synchronized (connectionLock) {
+			if (generation != connectionGeneration) {
+				return; // another thread has already reconnected
+			}
+			reconnectLocked();
+		}
+	}
+
+	private void reconnectLocked() {
+		System.out.println("WARNING: the AWS credentials have expired - reconnecting (the credentials are read again)");
+		long deadline = System.currentTimeMillis() + credentialsWaitMinutes * 60000L;
+		boolean announced = false;
+		while (true) {
+			try {
+				try {
+					if (con != null) {
+						con.close();
+					}
+				} catch (Exception ignore) {
+					// the old connection is not usable anyway
+				}
+				connect();
+				reconnects++;
+				connectionGeneration++;
+				System.out.println("reconnected - the scan continues");
+				return;
+			} catch (Exception ex) {
+				if (AthenaRetry.isExpiredCredentials(ex) && System.currentTimeMillis() < deadline) {
+					if (!announced) {
+						System.out.println("waiting up to " + credentialsWaitMinutes + " minutes for refreshed credentials (update the profile / environment variables) - trying again every 30 seconds");
+						announced = true;
+					}
+					sleep(30000L);
+				} else {
+					System.out.println("could not reconnect: " + shortMessage(ex));
+					stopCredentialsExpired();
+				}
+			}
+		}
+	}
+
+	private void stopCredentialsExpired() {
+		System.out.println("ERROR: the AWS credentials have expired and are still expired after reconnecting.");
+		System.out.println("\tthe scan is stopped (exit code 1): the output files are incomplete and no zip is created.");
+		System.out.println("\trefresh the credentials and run the scan again - or set credentials.expired.wait.minutes=<n> in the properties file, to wait for refreshed credentials during the scan");
+		System.exit(1);
+	}
+
+	private static void sleep(long millis) {
+		try {
+			Thread.sleep(millis);
+		} catch (InterruptedException ie) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	private static String shortText(String text) {
+		return text.length() > 80 ? text.substring(0, 80) + "..." : text;
+	}
+
+	/** write what was collected so far to the csv files (after each schema), so a scan that stops later leaves usable partial results */
+	private void flushOutputs() {
+		try {
+			otherObjWriter.flush();
+			tableWriter.flush();
+			viewWriter.flush();
+			viewColumnWriter.flush();
+			columnWriter.flush();
+			linksWriter.flush();
+			lineageWriter.flush();
+		} catch (Exception ex) {
+			System.out.println("WARNING: could not flush the output files: " + ex.getMessage());
+		}
+	}
+
+	/** what SHOW CREATE TABLE / VIEW (or DESCRIBE FORMATTED) returned for a table - read by a worker thread, written to the output by the main thread */
+	private static class TableDetails {
+		String ddl = "";
+		String location = "";
+		boolean ddlFailed = false;      // SHOW CREATE TABLE failed
+		boolean fromDescribe = false;   // ... and the details of DESCRIBE FORMATTED are used instead
+		final List<String> log = new ArrayList<String>();
+	}
+
+	private TableDetails fetchDetails(String schemaName, String tableName, boolean isView) {
+		TableDetails d = new TableDetails();
+		StringBuffer buf = new StringBuffer();
+		if (isView) {
+			d.log.add("\t\t\t" + tableName + " is a view");
+			d.log.add("\t\t\textracting create view statement:  SHOW CREATE VIEW " + schemaName + "." + tableName);
+			try {
+				try (ResultSet rs = query("SHOW CREATE VIEW " + quotedTrino(schemaName) + "." + quotedTrino(tableName))) {
+					while (rs.next()) {
+						buf.append(rs.getString(1) + "\n"); // show create view: 1 column
+					}
+				}
+			} catch (Exception ex) {
+				d.log.add("\t\t\tWARNING: SHOW CREATE VIEW failed: " + shortMessage(ex));
+			}
+			d.ddl = buf.toString();
+		} else {
+			d.log.add("\t\t\textracting create table statement:  SHOW CREATE TABLE " + schemaName + "." + tableName);
+			try {
+				try (ResultSet rs = query("SHOW CREATE TABLE " + quoted(schemaName) + "." + quoted(tableName))) {
+					while (rs.next()) {
+						buf.append(rs.getString(1) + "\n"); // show create table: 1 column
+					}
+				}
+				d.ddl = buf.toString();
+				d.location = extractLocation(d.ddl);
+				d.log.add("\t\t\tLocation=" + d.location);
+			} catch (Exception ex) {
+				// SHOW CREATE TABLE is not available for every table: a table created by a glue crawler for an xml file has no serde / input format
+				// ("SerDe Library: null") and athena fails with a NullPointerException. DESCRIBE FORMATTED works for those tables
+				d.ddlFailed = true;
+				d.log.add("\t\t\tWARNING: SHOW CREATE TABLE failed: " + shortMessage(ex));
+				List<String> describe = describeFormatted(schemaName, tableName);
+				if (describe != null) {
+					d.location = locationFromDescribe(describe);
+					d.ddl = "-- SHOW CREATE TABLE is not available for this table\n-- details from DESCRIBE FORMATTED:\n" + describeDetails(describe);
+					d.fromDescribe = true;
+					d.log.add("\t\t\tusing DESCRIBE FORMATTED instead, Location=" + d.location);
+				} else {
+					d.ddl = "";
+					d.location = "";
+					d.log.add("\t\t\tno DDL / location for this table - its columns are still extracted");
+				}
+			}
+		}
+		return d;
+	}
+
+	/** start reading the DDL of all the tables - several at the same time (parallel.queries); the results are collected in order by awaitDetails */
+	private Map<String, Future<TableDetails>> prefetchDetails(final String schemaName, List<String> tables, final Set<String> views) {
+		Map<String, Future<TableDetails>> result = new LinkedHashMap<String, Future<TableDetails>>();
+		ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, parallelQueries));
+		for (final String table : tables) {
+			result.put(table, pool.submit(() -> fetchDetails(schemaName, table, views.contains(table))));
+		}
+		pool.shutdown();   // the tasks that are waiting still run
+		return result;
+	}
+
+	private TableDetails awaitDetails(Future<TableDetails> future) {
+		try {
+			return future.get();
+		} catch (InterruptedException ie) {
+			Thread.currentThread().interrupt();
+		} catch (ExecutionException ee) {
+			System.out.println("WARNING: could not read the create statement: " + shortMessage(ee));
+		}
+		TableDetails failed = new TableDetails();
+		failed.ddlFailed = true;
+		return failed;
+	}
+
+	/** jdbc search patterns treat _ and % as wildcards (a_b also matches aXb) - results are checked against the exact name */
+	private static boolean sameName(String found, String wanted) {
+		return found == null || found.equalsIgnoreCase(wanted);
+	}
+
+	/** the tables and views of a schema: name -> TABLE / VIEW (one call) */
+	private Map<String, String> schemaObjects(String catalog, String schema) throws java.sql.SQLException {
+		Map<String, String> objects = new LinkedHashMap<String, String>();
+		try (ResultSet rs = withRetry("getTables " + schema, () -> dbMetaData.getTables(catalog, schema, null, null))) {
+			while (rs.next()) {
+				if (sameName(rs.getString("TABLE_SCHEM"), schema)) {
+					objects.put(rs.getString("TABLE_NAME"), rs.getString("TABLE_TYPE"));
+				}
+			}
+		}
+		return objects;
+	}
+
+	/** the columns of all the tables of a schema: table -> {name, type, size, position} (one call) */
+	private Map<String, List<String[]>> schemaColumns(String catalog, String schema) throws java.sql.SQLException {
+		Map<String, List<String[]>> columns = new LinkedHashMap<String, List<String[]>>();
+		try (ResultSet rs = withRetry("getColumns " + schema, () -> dbMetaData.getColumns(catalog, schema, null, null))) {
+			while (rs.next()) {
+				if (sameName(rs.getString("TABLE_SCHEM"), schema)) {
+					columns.computeIfAbsent(rs.getString("TABLE_NAME"), k -> new ArrayList<String[]>()).add(new String[] {
+						rs.getString("COLUMN_NAME"), rs.getString("TYPE_NAME"), rs.getString("COLUMN_SIZE"), rs.getString("ORDINAL_POSITION") });
+				}
+			}
+		}
+		return columns;
+	}
+
+	/** the columns of one table (when the bulk call is not available) */
+	private List<String[]> tableColumns(String catalog, String schema, String table) throws java.sql.SQLException {
+		List<String[]> rows = new ArrayList<String[]>();
+		try (ResultSet rs = columnsOf(catalog, schema, table)) {
+			while (rs.next()) {
+				if (sameName(rs.getString("TABLE_SCHEM"), schema) && table.equalsIgnoreCase(rs.getString("TABLE_NAME"))) {
+					rows.add(new String[] { rs.getString("COLUMN_NAME"), rs.getString("TYPE_NAME"), rs.getString("COLUMN_SIZE"), rs.getString("ORDINAL_POSITION") });
+				}
+			}
+		}
+		return rows;
+	}
+
+	/** for drivers where getTables returns nothing (the old v2 driver): show views / show tables */
+	private void legacyObjects(String schemaName, Set<String> views, List<String> tableList) {
+		System.out.println("\t\tgetting view list using: 'show views in " + schemaName + "' command");
+		try {
+			try (ResultSet viewRs = query("show views in " + quotedTrino(schemaName))) {
+				while (viewRs.next()) {
+					views.add(viewRs.getString(1)); // show views: 1 column
+				}
+			}
+		} catch (Exception ex) {
+			System.out.println("\t\tWARNING: show views in " + schemaName + " failed: " + shortMessage(ex));
+		}
+		System.out.println("\t\tgetting table list using: 'show tables in " + schemaName + "' command");
+		try {
+			try (ResultSet tables = query("show tables in " + quoted(schemaName))) {
+				while (tables.next()) {
+					tableList.add(tables.getString(1)); // show tables: 1 column
+				}
+			}
+		} catch (Exception ex) {
+			// one schema that cannot be read must not stop the scan of the others
+			System.out.println("\t\tWARNING: show tables in " + schemaName + " failed - schema skipped: " + shortMessage(ex));
+		}
+	}
+
+	/**
+	 * a database / view name for the commands that athena runs with the trino parser (show views, show create view): double quotes.
+	 * (the hive style commands - show tables, show create table, describe formatted - use backticks: see quoted)
+	 */
+	private static String quotedTrino(String name) {
+		return "\"" + name.replace("\"", "\"\"") + "\"";
+	}
+
+	/**
+	 * a database / table name for the athena DDL commands (show tables in .., show create table ..): in backticks, so names with special
+	 * characters (e.g. #$pecialdb) work
+	 */
+	private static String quoted(String name) {
+		return "`" + name.replace("`", "``") + "`";
+	}
+
 	/**
 	 * DESCRIBE FORMATTED <schema>.<table>: one text line per row (null if the command fails)
 	 */
-	private List<String> describeFormatted(Connection con, String schemaName, String tableName) {
-		try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery("DESCRIBE FORMATTED " + schemaName + "." + tableName)) {
+	private List<String> describeFormatted(String schemaName, String tableName) {
+		try (ResultSet rs = query("DESCRIBE FORMATTED " + quoted(schemaName) + "." + quoted(tableName))) {
 			List<String> rows = new ArrayList<String>();
 			while (rs.next()) {
 				rows.add(rs.getString(1));
